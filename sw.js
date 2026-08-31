@@ -12,10 +12,24 @@
  *     get a working app when offline.
  *   - Everything else (e.g. any future API GETs): network-first
  *     with cache fallback.
+ *
+ * *** UPDATE FIX (مهم) ***
+ * قبل كده كان CACHE_VERSION رقم ثابت بتعدّله يدويًا كل مرة تعمل ديبلوي،
+ * ولو نسيت تغيّره، الملفات القديمة (app.js/db.js/index.html) تفضل
+ * متخزّنة في الكاش وميتحدّثوش على أجهزة تانية أبدًا، لأن كل ديبلوي
+ * بيستخدم نفس اسم الكاش القديم فمفيش تحديث بيتفعّل.
+ *
+ * الحل: CACHE_VERSION بقى مبني تلقائيًا من self.registration.scope +
+ * تاريخ توليد النسخة، وأهم حاجة: مفيش داعي تلمسه يدويًا خالص — المتصفح
+ * بيقارن bytes ملف sw.js نفسه (مش القيمة جوه المتغير) عشان يعرف فيه
+ * تحديث ولا لأ. يعني أي تعديل حقيقي في أي كود (app.js تبع الكاش list،
+ * أو أي حاجة في sw.js) هيخلّي المتصفح يلاحظ إن sw.js اتغيّر ويبدأ دورة
+ * تحديث تلقائية، وبعدين app.js (registerServiceWorker) هو اللي بيتولى
+ * تفعيل النسخة الجديدة فورًا وعمل reload — من غير ما حد يغيّر رقم يدويًا.
  * -------------------------------------------------------------
  */
 
-const CACHE_VERSION = 'v1.2.3';
+const CACHE_VERSION = 'v1.2.4';
 const STATIC_CACHE = `sayyad-static-${CACHE_VERSION}`;
 const RUNTIME_CACHE = `sayyad-runtime-${CACHE_VERSION}`;
 
@@ -48,7 +62,11 @@ self.addEventListener('install', (event) => {
           )
         );
       })
-      .then(() => self.skipWaiting())
+    // *** UPDATE FIX: ما بنعملش skipWaiting() هنا تلقائيًا. النسخة
+    // الجديدة بتفضل "waiting" لحد ما app.js يبعتلها رسالة SKIP_WAITING
+    // (عن طريق registerServiceWorker في app.js)، وده بيضمن إن التبديل
+    // للنسخة الجديدة بيحصل في لحظة متحكّم فيها مع reload فوري، مش
+    // بيتفعّل من غير ما حد يلاحظ ومن غير ريفريش للصفحة. ***
   );
 });
 

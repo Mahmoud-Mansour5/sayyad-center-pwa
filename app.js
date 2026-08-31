@@ -38,7 +38,12 @@
      =================================================================== */
 
   const CONFIG = {
-    API_ENDPOINT: 'https://script.google.com/macros/s/AKfycby9DPOhphA6-BItkFoxlnF5QaURwHIldCRaqp0Junx-zvFe9le0dhc6N7_XN5myAZuz/exec',
+    // ── Supabase ──
+    // هتحط هنا الـ URL والـ anon key بتوع مشروعك على Supabase.
+    // سيبهم فاضيين دلوقتي زي ما طلبت — التطبيق هيشتغل أوفلاين بس لحد
+    // ما تحطهم (isApiConfigured() بترجع false لو فاضيين).
+    SUPABASE_URL: 'https://axmjxqcylrjwcjoigkxh.supabase.co',
+    SUPABASE_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImF4bWp4cWN5bHJqd2Nqb2lna3hoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODgxMjQ3NDQsImV4cCI6MjEwMzcwMDc0NH0.q3RGF2yZHkJj2PanYpaQ9pC2pxOHdwOi8jIQlT032Rs',
 
     // Change #1: hardcoded admin PIN
     ADMIN_PIN: '1234',
@@ -74,6 +79,132 @@
   };
 
   /* ===================================================================
+     SUPABASE CLIENT
+     -------------------------------------------------------------------
+     الـ SDK بيحمّل نفسه على window.supabase (من الـ CDN في index.html).
+     عشان منتعارضش على الاسم، بنعمل عميل باسم مختلف (supabaseClient)
+     ونسيب window.supabase زي ما هي (بتاعة المكتبة نفسها).
+     لو الـ URL/KEY فاضيين، supabaseClient بتفضل null وكل الدوال اللي
+     بتكلم Supabase بترجع بهدوء من غير ما تكسر شغل الأوفلاين.
+     =================================================================== */
+
+  let supabaseClient = null;
+
+  function initSupabaseClient() {
+    if (supabaseClient) return supabaseClient;
+    if (!CONFIG.SUPABASE_URL || !CONFIG.SUPABASE_KEY) return null;
+    if (!window.supabase || typeof window.supabase.createClient !== 'function') {
+      console.warn('[Supabase] SDK غير محمّل — تأكد من تضمين الـ CDN في index.html');
+      return null;
+    }
+    try {
+      supabaseClient = window.supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_KEY);
+      return supabaseClient;
+    } catch (err) {
+      console.warn('[Supabase] فشل إنشاء العميل', err);
+      return null;
+    }
+  }
+
+  function isApiConfigured() {
+    return !!(CONFIG.SUPABASE_URL && CONFIG.SUPABASE_KEY && initSupabaseClient());
+  }
+
+  /* ── Mapping helpers: local camelCase shape <-> Supabase snake_case row ── */
+
+  function studentToRow(student) {
+    return {
+      student_id:     Number(student.id),
+      student_name:   student.name,
+      parent_phone:   student.phone || null,
+      academic_year:  student.year   || null,
+      branch:         student.branch || null,
+      study_day:      student.day    || null,
+      study_time:     student.time   || null,
+      student_group:  student.group  || null,
+    };
+  }
+
+  function rowToStudent(row) {
+    return {
+      id:         String(row.student_id),
+      name:       row.student_name,
+      phone:      row.parent_phone || '',
+      year:       row.academic_year || '',
+      branch:     row.branch || '',
+      day:        row.study_day || '',
+      time:       row.study_time || '',
+      group:      row.student_group || buildGroupLabel(row.academic_year, row.branch),
+      syncStatus: 'synced',
+      createdAt:  row.created_at ? new Date(row.created_at).getTime() : Date.now(),
+    };
+  }
+
+  function recordToRow(record) {
+    return {
+      record_id:         record.recordId,
+      student_id:        Number(record.studentId),
+      student_name:      record.studentName || null,
+      student_group:     record.group || null,
+      attendance_status: 'present',
+      homework_grade:    record.homeworkGrade == null ? null : Number(record.homeworkGrade),
+      homework_max:      record.homeworkMax   == null ? null : Number(record.homeworkMax),
+      exam_grade:        record.examGrade     == null ? null : Number(record.examGrade),
+      exam_max:          record.examMax       == null ? null : Number(record.examMax),
+      notes:             record.notes || null,
+      status:            record.status,
+      date_key:          record.dateKey,
+      parent_phone:      record.parentPhone || null,
+      approved_at:       record.approvedAt ? new Date(record.approvedAt).toISOString() : null,
+    };
+  }
+
+  function rowToRecord(row) {
+    return {
+      recordId:      row.record_id,
+      studentId:     String(row.student_id),
+      studentName:   row.student_name || '',
+      group:         row.student_group || '',
+      branch:        '', // مش مخزّنة في جدول records في Supabase — هتتجاب من الطالب لو محتاجينها
+      year:          '',
+      day:           '',
+      time:          '',
+      checkinAt:     row.created_at ? new Date(row.created_at).getTime() : Date.now(),
+      homeworkGrade: row.homework_grade,
+      homeworkMax:   row.homework_max,
+      examGrade:     row.exam_grade,
+      examMax:       row.exam_max,
+      notes:         row.notes || '',
+      status:        row.status || 'approved',
+      dateKey:       row.date_key,
+      createdAt:     row.created_at ? new Date(row.created_at).getTime() : Date.now(),
+      updatedAt:     Date.now(),
+      approvedAt:    row.approved_at ? new Date(row.approved_at).getTime() : null,
+      syncedAt:      Date.now(),
+    };
+  }
+
+  /**
+   * سجلات Supabase محتاجة student_group/branch/year/day/time عشان
+   * الواجهة (بطاقات الطلاب، التقارير...) تشتغل صح بعد السحب.
+   * الدالة دي بتكمل الحقول الناقصة من بيانات الطالب المحلية (state.students)
+   * بعد ما نكون سحبناها بالفعل من fetchInitialData.
+   */
+  function enrichRecordFromStudent(record) {
+    const student = state.students.find((s) => String(s.id) === String(record.studentId));
+    if (!student) return record;
+    return {
+      ...record,
+      studentName: record.studentName || student.name,
+      group:       record.group  || student.group  || '',
+      branch:      record.branch || student.branch || '',
+      year:        record.year   || student.year   || '',
+      day:         record.day    || student.day    || '',
+      time:        record.time   || student.time   || '',
+    };
+  }
+
+  /* ===================================================================
      STATE
      =================================================================== */
 
@@ -84,20 +215,23 @@
     settings:            {},
     searchQuery:         '',
     activeGroup:         'all',
+    // فلتر صفحة الطلاب: السنتر + المرحلة الدراسية (مستقل عن فلاتر الاعتماد)
+    studentsFilterBranch: '',
+    studentsFilterYear:   '',
     activeTab:           'attendance',   // 'attendance' | 'approvals' | 'reports'
     isSyncing:           false,
     isFetchingInitialData: false,
     editingRecordId:     null,
     pendingConfirmAction: null,
 
-    // Change #4: current approval filter values (now includes branch)
-    approvalFilterBranch: '',
-    approvalFilterYear:   '',
-    approvalFilterDay:    '',
-    approvalFilterTime:   '',
-
-    // Approvals search query
+    // Approvals search query (Session Cards)
     approvalsSearchQuery: '',
+
+    // Session Cards: cache of last-rendered groups + active edit-session state
+    sessionGroups:     null,
+    editingSessionKey: null,
+    editSessionState:  null,
+    editSessionGroup:  null,
 
     // Reports: the group key currently open in the expand modal
     reportExpandGroupKey: null,
@@ -117,7 +251,8 @@
      =================================================================== */
 
   function todayKey() {
-    const d = new Date();
+    // إجبار النظام على قراءة التوقيت بناءً على ساعة القاهرة
+    const d = new Date(new Date().toLocaleString("en-US", {timeZone: "Africa/Cairo"}));
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
 
@@ -252,6 +387,10 @@
     els.pendingCountDisplay = $('#pendingCountDisplay');
     els.localQueueSummary   = $('#localQueueSummary');
 
+    // فلتر صفحة الطلاب: السنتر + المرحلة الدراسية
+    els.studentsFilterBranch = $('#studentsFilterBranch');
+    els.studentsFilterYear   = $('#studentsFilterYear');
+
     els.statTotalStudents   = $('#statTotalStudents');
     els.statActiveGroups    = $('#statActiveGroups');
     els.statPendingApprovals = $('#statPendingApprovals');
@@ -264,14 +403,8 @@
     els.approvalsSearch      = $('#approvalsSearch');
     els.clearApprovalsSearch = $('#clearApprovalsSearchBtn');
 
-    // Change #4 (updated): drill-down filter dropdowns, now includes Branch
-    els.filterBranch = $('#filterBranch');
-    els.filterYear   = $('#filterYear');
-    els.filterDay    = $('#filterDay');
-    els.filterTime   = $('#filterTime');
-
     els.studentCardTemplate  = $('#studentCardTemplate');
-    els.approvalCardTemplate = $('#approvalCardTemplate');
+    els.sessionCardTemplate  = $('#sessionCardTemplate');
     els.reportCardTemplate   = $('#reportCardTemplate');  // Task 3
 
     // Reports view elements
@@ -288,17 +421,16 @@
     els.reportExpandMetrics = $('#reportExpandMetrics');
     els.reportExpandList    = $('#reportExpandList');
 
-    // Edit modal
-    els.editModal          = $('#editModal');
-    els.editModalClose     = $('#editModalClose');
-    els.editStudentName    = $('#editStudentName');
-    els.editHomeworkGrade  = $('#editHomeworkGrade');
-    els.editHomeworkMax    = $('#editHomeworkMax');
-    els.editExamGrade      = $('#editExamGrade');
-    els.editExamMax        = $('#editExamMax');
-    els.editNotes          = $('#editNotes');
-    els.saveEditBtn        = $('#saveEditBtn');
-    els.deleteRecordBtn    = $('#deleteRecordBtn');
+    // Edit Session modal
+    els.editSessionModal        = $('#editSessionModal');
+    els.editSessionModalClose   = $('#editSessionModalClose');
+    els.editSessionTitle        = $('#editSessionTitle');
+    els.editSessionSub          = $('#editSessionSub');
+    els.editSessionSearch       = $('#editSessionSearch');
+    els.editSessionStudentList  = $('#editSessionStudentList');
+    els.editSessionRowTemplate  = $('#editSessionStudentRowTemplate');
+    els.cancelEditSessionBtn    = $('#cancelEditSessionBtn');
+    els.saveSessionEditBtn      = $('#saveSessionEditBtn');
 
     // Confirm modal
     els.confirmModal     = $('#confirmModal');
@@ -378,35 +510,74 @@
      API — INITIAL DATA FETCH
      =================================================================== */
 
+  /**
+   * PULL قبل الحصة: نجيب كل الطلاب + الإعدادات + سجلات النهاردة من Supabase
+   * ونخزّنهم في IndexedDB. ده بيحصل أونلاين قبل ما المعلم يدخل الأوفلاين.
+   */
   async function fetchInitialData() {
     if (state.isFetchingInitialData || !navigator.onLine) return;
     state.isFetchingInitialData = true;
     updateSyncBadge();
 
     try {
-      if (!isApiConfigured()) {
-        console.info('[Init] No API endpoint configured; running on cached data.');
+      const sb = initSupabaseClient();
+      if (!sb) {
+        console.info('[Init] Supabase غير مُهيّأ (URL/KEY فاضيين) — التطبيق شغال على البيانات المحفوظة محليًا.');
         return;
       }
 
-      const res  = await fetch(`${CONFIG.API_ENDPOINT}?action=bootstrap&t=${Date.now()}`, { method: 'GET' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
+      // 1) كل الطلاب
+      const { data: studentRows, error: studentsErr } = await sb
+        .from('students')
+        .select('*');
+      if (studentsErr) throw studentsErr;
 
-      if (Array.isArray(data.students)) {
-        state.students = await db.replaceAllStudents(data.students);
+      if (Array.isArray(studentRows)) {
+        const mapped = studentRows.map(rowToStudent);
+        state.students = await db.replaceAllStudents(mapped);
       }
-      if (data.settings && typeof data.settings === 'object') {
-        for (const key of Object.keys(data.settings)) {
-          await db.setSetting(key, data.settings[key]);
+
+      // 2) كل الإعدادات (category/value) — نجمّعها في شكل {branches:[...], years:[...], ...}
+      const { data: settingsRows, error: settingsErr } = await sb
+        .from('settings')
+        .select('*');
+      if (settingsErr) throw settingsErr;
+
+      if (Array.isArray(settingsRows) && settingsRows.length > 0) {
+        const grouped = {};
+        settingsRows.forEach((row) => {
+          const cat = row.category;
+          if (!grouped[cat]) grouped[cat] = [];
+          grouped[cat].push(row.value);
+        });
+        for (const key of Object.keys(grouped)) {
+          await db.setSetting(key, grouped[key]);
         }
         state.settings = await db.getAllSettings();
       }
 
+      // 3) سجلات النهاردة بس (date_key = اليوم) — عشان الجهاز يبقى عارف
+      //    مين خلّص حضوره/اعتماده بالفعل من أجهزة تانية قبل ما ندخل الأوفلاين.
+      const today = todayKey();
+      const { data: recordRows, error: recordsErr } = await sb
+        .from('records')
+        .select('*')
+        .eq('date_key', today);
+      if (recordsErr) throw recordsErr;
+
+      if (Array.isArray(recordRows)) {
+        for (const row of recordRows) {
+          const localRecord = enrichRecordFromStudent(rowToRecord(row));
+          // dedup بالـ student_id + date_key — لا تكرار لنفس الطالب في نفس اليوم
+          await db.mergeServerRecord(localRecord);
+        }
+        state.records = await db.getAllRecords();
+      }
+
       await db.setMeta('lastFetchAt', Date.now());
-      console.info('[Init] Remote data refreshed.');
+      console.info('[Init] تم تحديث البيانات من Supabase.');
     } catch (err) {
-      console.warn('[Init] Could not fetch remote data.', err);
+      console.warn('[Init] تعذّر جلب البيانات من Supabase.', err);
     } finally {
       state.isFetchingInitialData = false;
       updateSyncBadge();
@@ -505,17 +676,17 @@
       els.studentSearch.focus();
     });
 
-    // ── Task 2 — Approvals in-view search ──
+    // ── Task 2 — Approvals in-view search (now filters Session Cards) ──
     els.approvalsSearch.addEventListener('input', (e) => {
       state.approvalsSearchQuery = e.target.value.trim().toLowerCase();
       els.clearApprovalsSearch.classList.toggle('hidden', state.approvalsSearchQuery.length === 0);
-      renderApprovalsList();
+      renderSessionCards();
     });
     els.clearApprovalsSearch.addEventListener('click', () => {
       els.approvalsSearch.value  = '';
       state.approvalsSearchQuery = '';
       els.clearApprovalsSearch.classList.add('hidden');
-      renderApprovalsList();
+      renderSessionCards();
       els.approvalsSearch.focus();
     });
 
@@ -528,46 +699,34 @@
       renderStudentsList();
     });
 
+    // فلتر صفحة الطلاب: السنتر + المرحلة الدراسية
+    if (els.studentsFilterBranch) {
+      els.studentsFilterBranch.addEventListener('change', () => {
+        state.studentsFilterBranch = els.studentsFilterBranch.value;
+        renderStudentsList();
+      });
+    }
+    if (els.studentsFilterYear) {
+      els.studentsFilterYear.addEventListener('change', () => {
+        state.studentsFilterYear = els.studentsFilterYear.value;
+        renderStudentsList();
+      });
+    }
+
     // Students list (delegated)
     els.studentsList.addEventListener('click', handleStudentListClick);
 
-    // Approvals list (delegated)
+    // Approvals list (delegated) — Session Cards architecture
     els.approvalsList.addEventListener('click', handleApprovalsListClick);
-    els.approveAllBtn.addEventListener('click', handleApproveAll);
 
-    // Change #4 (updated): cascading filter dropdowns, Branch comes first
-    els.filterBranch.addEventListener('change', () => {
-      state.approvalFilterBranch = els.filterBranch.value;
-      state.approvalFilterYear   = '';
-      state.approvalFilterDay    = '';
-      state.approvalFilterTime   = '';
-      populateApprovalFilters();
-      renderApprovalsList();
+    // Edit Session modal
+    els.editSessionModalClose.addEventListener('click', closeEditSessionModal);
+    els.editSessionModal.addEventListener('click', (e) => { if (e.target === els.editSessionModal) closeEditSessionModal(); });
+    els.cancelEditSessionBtn.addEventListener('click', closeEditSessionModal);
+    els.saveSessionEditBtn.addEventListener('click', saveSessionEdit);
+    els.editSessionSearch.addEventListener('input', () => {
+      renderEditSessionStudentList(els.editSessionSearch.value.trim().toLowerCase());
     });
-    els.filterYear.addEventListener('change', () => {
-      state.approvalFilterYear = els.filterYear.value;
-      state.approvalFilterDay  = '';
-      state.approvalFilterTime = '';
-      populateDayFilter();
-      populateTimeFilter();
-      renderApprovalsList();
-    });
-    els.filterDay.addEventListener('change', () => {
-      state.approvalFilterDay  = els.filterDay.value;
-      state.approvalFilterTime = '';
-      populateTimeFilter();
-      renderApprovalsList();
-    });
-    els.filterTime.addEventListener('change', () => {
-      state.approvalFilterTime = els.filterTime.value;
-      renderApprovalsList();
-    });
-
-    // Edit modal
-    els.editModalClose.addEventListener('click', closeEditModal);
-    els.editModal.addEventListener('click', (e) => { if (e.target === els.editModal) closeEditModal(); });
-    els.saveEditBtn.addEventListener('click', saveEditModal);
-    els.deleteRecordBtn.addEventListener('click', confirmDeleteFromEdit);
 
     // Confirm modal
     els.confirmCancelBtn.addEventListener('click', closeConfirmModal);
@@ -683,46 +842,106 @@
     }
   }
 
+  /**
+   * SYNC (بعد رجوع النت وقت/بعد الحصة):
+   *   1. PUSH الطلاب الجدد (pending_creation) لجدول students.
+   *   2. PUSH السجلات اللي محتاجة ترفع لجدول records:
+   *        - "pending"  → لسه بانتظار اعتماد الأدمن (رفعها هنا هو اللي
+   *                        بيخلّي طابور الاعتماد المركزي يشوفها أصلاً).
+   *        - "approved" → اتعمدت محليًا وجاهزة تتقفل كـ "synced".
+   *        - "failed"   → محاولة رفع سابقة فشلت، بنعيد المحاولة.
+   *      *** BUGFIX: قبل كده كانت approved/failed بس، فالـ pending records
+   *      (اللي هي أصل طابور الاعتماد) ما كانتش بتتبعت خالص. ***
+   *   3. PULL فوري لكل سجلات النهاردة من Supabase، ودمجها محليًا بمنع التكرار
+   *      (student_id + date_key) — عشان أي جهاز تاني يبقى شايف نفس الصورة.
+   */
   async function triggerSync() {
     if (state.isSyncing || !navigator.onLine) return;
 
-    const pendingStudents = await db.getStudentsPendingCreation();
-    const toSyncRecords   = state.records.filter((r) => r.status === 'approved' || r.status === 'failed');
+    const sb = initSupabaseClient();
+    if (!sb) return; // Supabase مش متهيّأ — نفضل نشتغل أوفلاين بهدوء
 
-    if (pendingStudents.length === 0 && toSyncRecords.length === 0) return;
+    const pendingStudents = await db.getStudentsPendingCreation();
+    // *** BUGFIX: لازم نضيف 'pending' هنا — دي السجلات اللي المستخدم
+    // لسه دلوقتي ضغط "إرسال للاعتماد" عليها. من غيرها الأدمن مش هيشوف
+    // حاجة في طابور الاعتماد المركزي أبدًا. ***
+    //
+    // *** BUGFIX (سجلات يتيمة بعد استبدال قاعدة البيانات) ***
+    // لو الأدمن مسح/استبدل جدول الطلاب على Supabase، أي سجل محلي
+    // pending/failed/draft كان قاعد على جهاز لطالب "مبقاش موجود" في
+    // state.students الحالية، كان بيترفع تاني لـ Supabase كل مرة يحصل
+    // sync. الحل: أي سجل كده يتحذف محليًا فورًا قبل أي محاولة رفع.
+    const knownStudentIds = new Set(state.students.map((s) => String(s.id)));
+    const orphanedRecords = state.records.filter(
+      (r) => (r.status === 'pending' || r.status === 'failed' || r.status === 'draft') &&
+             !knownStudentIds.has(String(r.studentId))
+    );
+    for (const orphan of orphanedRecords) {
+      await db.deleteRecord(orphan.recordId);
+    }
+    if (orphanedRecords.length > 0) {
+      state.records = await db.getAllRecords();
+    }
+
+    const toSyncRecords = state.records.filter(
+      (r) => r.status === 'pending' || r.status === 'approved' || r.status === 'failed'
+    );
+
+    if (pendingStudents.length === 0 && toSyncRecords.length === 0) {
+      // مفيش حاجة نبعتها، بس ممكن لسه نحتاج نسحب تحديثات من أجهزة تانية
+      await pullTodayRecordsAndMerge(sb);
+      return;
+    }
 
     state.isSyncing = true;
     updateSyncBadge();
 
+    // ── 1) PUSH الطلاب الجدد ──
     for (const student of pendingStudents) {
       try {
-        const ok = await pushStudentToApi(student);
+        const ok = await pushStudentToApi(sb, student);
         if (ok) {
           await db.upsertStudent({ ...student, syncStatus: 'synced' });
         }
-      } catch (err) { /* keep trying next time */ }
+      } catch (err) { /* هنعيد المحاولة في الدورة الجاية */ }
     }
 
+    // ── 2) PUSH السجلات ──
     let recSuccess = 0, recFail = 0;
     for (const record of toSyncRecords) {
+      // نحتفظ بالحالة الأصلية قبل المحاولة عشان نعرف الحالة "المستهدفة"
+      // بعد نجاح الرفع — رفع سجل "pending" لازم يفضل "pending" محليًا
+      // (لسه بانتظار اعتماد الأدمن)، مش يتحول لـ "synced" غلط.
+      const wasStatus = record.status;
       try {
-        const ok = await pushRecordToApi(record);
+        const ok = await pushRecordToApi(sb, record);
         if (ok) {
-          record.status   = 'synced';
+          // *** BUGFIX: الحالة بعد النجاح تعتمد على وين كان السجل ذاهب،
+          // مش تتثبّت على 'synced' دايمًا:
+          //   - approved (أو failed كان أصله approved) → synced (اكتمل تمامًا).
+          //   - pending  (أو failed كان أصله pending)  → يفضل pending
+          //     محليًا، لأنه لسه محتاج اعتماد الأدمن؛ الرفع هنا معناه بس
+          //     إنه بقى مرئي في طابور الاعتماد المركزي على Supabase.
+          record.status = (wasStatus === 'approved') ? 'synced' : 'pending';
           record.syncedAt = Date.now();
           await db.upsertRecord(record);
           recSuccess++;
         } else {
           record.status = 'failed';
+          record.failedFromStatus = wasStatus === 'failed' ? (record.failedFromStatus || wasStatus) : wasStatus;
           await db.upsertRecord(record);
           recFail++;
         }
       } catch (err) {
         record.status = 'failed';
+        record.failedFromStatus = wasStatus === 'failed' ? (record.failedFromStatus || wasStatus) : wasStatus;
         await db.upsertRecord(record);
         recFail++;
       }
     }
+
+    // ── 3) PULL فوري بعد الدفع، لضمان مطابقة كل الأجهزة لنفس الصورة ──
+    await pullTodayRecordsAndMerge(sb);
 
     state.students = await db.getAllStudents();
     state.records  = await db.getAllRecords();
@@ -733,82 +952,145 @@
     if (recFail    > 0) showToast(`تعذّرت مزامنة ${recFail} سجل، سيُعاد المحاولة تلقائيًا`, 'error');
 
     updatePendingBadge();
-    if (state.activeTab === 'approvals') renderApprovalsView();
-    if (state.activeTab === 'reports')   renderReportsView();
+    if (state.activeTab === 'attendance') renderStudentsList();
+    if (state.activeTab === 'approvals')  renderApprovalsView();
+    if (state.activeTab === 'reports')    renderReportsView();
   }
 
-  async function pushRecordToApi(record) {
-    if (!isApiConfigured()) {
-      console.info('[Sync] No API endpoint — simulating push.', record);
-      return true;
-    }
+  /**
+   * يسحب سجلات النهاردة من Supabase ويدمجها محليًا مع منع التكرار.
+   * قاعدة مهمة: سجل محلي "draft" (خطوة 1 لسه ما بعتتش) ما بيتلمسش هنا إلا
+   * لو فعلاً فيه سجل مختلف من جهاز تاني لنفس الطالب/اليوم وصل السيرفر —
+   * وقتها بيانات السيرفر (الأوفق/الأحدث اعتمادًا) بتاخد الأولوية
+   * (المنطق ده جوه db.mergeServerRecord).
+   */
+  async function pullTodayRecordsAndMerge(sb) {
     try {
-      const res = await fetch(CONFIG.API_ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          type:          'record',
-          recordId:      record.recordId,
-          studentId:     record.studentId,
-          studentName:   record.studentName,
-          group:         record.group,
-          branch:        record.branch,
-          year:          record.year,
-          day:           record.day,
-          time:          record.time,
-          attendance:    'present',
-          checkinAt:     record.checkinAt,
-          homeworkGrade: record.homeworkGrade,
-          homeworkMax:   record.homeworkMax,
-          examGrade:     record.examGrade,
-          examMax:       record.examMax,
-          notes:         record.notes,
-          approvedBy:    record.approvedBy,
-          dateKey:       record.dateKey,
-          createdAt:     record.createdAt,
-          approvedAt:    record.approvedAt,
-        }),
-      });
-      return res.ok;
+      const today = todayKey();
+      const { data: recordRows, error } = await sb
+        .from('records')
+        .select('*')
+        .eq('date_key', today);
+      if (error) throw error;
+
+      if (Array.isArray(recordRows)) {
+        for (const row of recordRows) {
+          const localRecord = enrichRecordFromStudent(rowToRecord(row));
+          await db.mergeServerRecord(localRecord);
+        }
+        state.records = await db.getAllRecords();
+
+        // Session Cards / Reports / Attendance auto-refresh, عشان أي جهاز
+        // يشوف حالة السجلات الحقيقية فورًا (زرار "حاضر" يتعطل تلقائيًا
+        // لو الجلسة اتعمدت من جهاز تاني، بدل ما يفضل شغال بالغلط).
+        if (state.activeTab === 'attendance') renderStudentsList();
+        if (state.activeTab === 'approvals')  renderApprovalsView();
+        if (state.activeTab === 'reports')    renderReportsView();
+      }
+    } catch (err) {
+      console.warn('[Sync] تعذّر سحب سجلات اليوم من Supabase.', err);
+    }
+  }
+
+  /**
+   * PUSH سجل واحد لجدول records في Supabase.
+   * بنستخدم upsert بمفتاح record_id (PRIMARY KEY) عشان لو السجل اتبعت
+   * قبل كده (مثلاً فشل ثم حاولنا تاني)، يتحدّث بدل ما يتكرر.
+   */
+  async function pushRecordToApi(sb, record) {
+    try {
+      const row = recordToRow(record);
+      const { error } = await sb
+        .from('records')
+        .upsert(row, { onConflict: 'record_id' });
+      if (error) throw error;
+      return true;
     } catch (err) {
       console.warn('[Sync] Record push failed', record.recordId, err);
-      return false;
+      return false; // فشل صامت — هنعيد المحاولة تلقائيًا في الدورة الجاية
     }
   }
 
-  async function pushStudentToApi(student) {
-    if (!isApiConfigured()) {
-      console.info('[Sync] No API endpoint — simulating student push.', student);
-      return true;
-    }
+  /**
+   * PUSH طالب جديد اتسجل أوفلاين لجدول students في Supabase.
+   * upsert بمفتاح student_id عشان لو نفس الطالب اتحاول رفعه مرتين
+   * (مثلاً فشلت المحاولة الأولى) ميتكررش.
+   */
+  async function pushStudentToApi(sb, student) {
     try {
-      const res = await fetch(CONFIG.API_ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ type: 'new_student', student }),
-      });
-      return res.ok;
+      const row = studentToRow(student);
+      const { error } = await sb
+        .from('students')
+        .upsert(row, { onConflict: 'student_id' });
+      if (error) throw error;
+      return true;
     } catch (err) {
       console.warn('[Sync] Student push failed', student.id, err);
-      return false;
+      return false; // فشل صامت — هيفضل pending_creation لحد النجاح
     }
   }
 
-  function isApiConfigured() {
-    return !!CONFIG.API_ENDPOINT && !CONFIG.API_ENDPOINT.includes('REPLACE_WITH_YOUR_DEPLOYMENT_ID');
-  }
-
+  /**
+   * *** UPDATE FIX (مُعدَّل بعد ملاحظتك) ***
+   * الهدف الأساسي لسه قائم: أي رفع كود جديد لازم يوصل للأجهزة تلقائيًا
+   * من غير ما حد يغيّر رقم CACHE_VERSION يدويًا.
+   *
+   * لكن *بدون* أي reload تلقائي مفروض على المستخدم. اللي بيحصل دلوقتي:
+   *   1. أي service worker جديد بيتكتشف → نستنى يخلص "installed" وبعدين
+   *      نبعتله SKIP_WAITING عشان يتفعّل في الخلفية (يبقى هو المتحكم في
+   *      طلبات الشبكة الجديدة)، من غير أي تأثير على الصفحة المفتوحة حاليًا.
+   *   2. نفحص كل ساعة (وكل ما التاب يرجع visible) هل فيه نسخة أحدث على
+   *      السيرفر، بدل ما نستنى فحص المتصفح التلقائي البطيء.
+   *   3. أول ما نسخة جديدة تخلص تفعيل، بنوري توست بسيط وبس — مفيش
+   *      reload، مفيش أي قطع لشغل السكرتيرة. لو عايزة تاخد آخر نسخة،
+   *      تضغط على التوست هي بنفسها وقتها المناسب (أو حتى تتجاهله
+   *      والتحديث هيتطبّق تلقائي أول ما تقفل وتفتح التاب تاني بشكل طبيعي).
+   */
   function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
+
     window.addEventListener('load', () => {
       navigator.serviceWorker.register('sw.js').then((reg) => {
+
+        // لو فيه نسخة "waiting" أصلاً وقت ما فتحنا → فعّلها في الخلفية.
+        if (reg.waiting) {
+          reg.waiting.postMessage('SKIP_WAITING');
+        }
+
         reg.addEventListener('updatefound', () => {
           const nw = reg.installing;
-          if (nw) nw.addEventListener('statechange', () => {
-            if (nw.state === 'activated') console.info('[SW] Cache updated.');
+          if (!nw) return;
+          nw.addEventListener('statechange', () => {
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+              // نسخة جديدة خلصت التنزيل — فعّلها في الخلفية (بدون reload).
+              nw.postMessage('SKIP_WAITING');
+            } else if (nw.state === 'activated') {
+              console.info('[SW] Cache updated.');
+            }
           });
         });
+
+        // فحص دوري يجبر المتصفح يطلب sw.js من السيرفر تاني (مش من الكاش)
+        // بدل ما يستنى الفحص التلقائي البطيء.
+        setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000); // كل ساعة
+
+        // كل ما المستخدم يرجّع فتح/يظهر التاب، افحص فورًا كمان.
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') reg.update().catch(() => {});
+        });
+
       }).catch((err) => console.warn('[SW] Registration failed', err));
+
+      // النسخة الجديدة بقت شغالة (controllerchange) — من غير أي reload
+      // إجباري. بس نوري توست يسيب القرار للمستخدم يضغط عليه لو حابب
+      // يحدّث الصفحة دلوقتي؛ غير كده، هيتطبّق تلقائي أول ما هو يقفل
+      // ويفتح التاب بنفسه في وقت طبيعي.
+      let notifiedUpdate = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (notifiedUpdate) return;
+        notifiedUpdate = true;
+        showUpdateAvailableToast();
+      });
 
       navigator.serviceWorker.ready.then((reg) => {
         if ('sync' in reg) reg.sync.register('sayyad-sync-queue').catch(() => {});
@@ -818,6 +1100,32 @@
         if (event.data && event.data.type === 'SAYYAD_TRIGGER_SYNC') triggerSync();
       });
     });
+  }
+
+  /**
+   * توست بسيط بيقول "فيه نسخة جديدة" ومعاه زرار "تحديث الآن" اختياري.
+   * لو المستخدم مضغطش، التوست بيختفي لوحده والتحديث هيتطبّق طبيعي في
+   * المرة الجاية اللي يفتح فيها التطبيق من جديد — مفيش أي إجبار.
+   */
+  function showUpdateAvailableToast() {
+    const toast = document.createElement('div');
+    toast.className = 'toast toast-info';
+    toast.innerHTML = `
+      <span>🔄</span>
+      <span>فيه تحديث جديد للتطبيق</span>
+      <button type="button" data-role="updateNowBtn" style="margin-inline-start:8px;text-decoration:underline;background:none;border:none;color:inherit;cursor:pointer;">تحديث الآن</button>
+    `;
+    els.toastContainer.appendChild(toast);
+
+    toast.querySelector('[data-role="updateNowBtn"]').addEventListener('click', () => {
+      window.location.reload();
+    });
+
+    // اختفاء تلقائي بعد فترة أطول من التوست العادي (مش استعجال على قرار المستخدم)
+    setTimeout(() => {
+      toast.classList.add('toast-out');
+      setTimeout(() => toast.remove(), 250);
+    }, 12000);
   }
 
   /* ===================================================================
@@ -831,12 +1139,19 @@
     $$('.chip', els.groupChips).forEach((c) => {
       c.classList.toggle('active', c.dataset.group === state.activeGroup);
     });
+    populateStudentsFilters();
   }
 
   function getFilteredStudents() {
     let list = state.students;
     if (state.activeGroup !== 'all') {
       list = list.filter((s) => s.group === state.activeGroup);
+    }
+    if (state.studentsFilterBranch) {
+      list = list.filter((s) => (s.branch || '') === state.studentsFilterBranch);
+    }
+    if (state.studentsFilterYear) {
+      list = list.filter((s) => (s.year || '') === state.studentsFilterYear);
     }
     const q = state.searchQuery.trim().toLowerCase();
     if (q) {
@@ -848,10 +1163,35 @@
     return list;
   }
 
+  /**
+   * تعبئة قايمتي "السنتر" و"المرحلة الدراسية" في صفحة الطلاب.
+   * بتاخد القيم من إعدادات المركز (settings) لو موجودة، وإلا من قيم
+   * الطلاب الفعلية الموجودة فعلاً — عشان القايمة تفضل مفيدة حتى لو
+   * الإعدادات لسه فاضية.
+   */
+  function populateStudentsFilters() {
+    if (!els.studentsFilterBranch || !els.studentsFilterYear) return;
+
+    const settingsBranches = (state.settings && state.settings.branches) || [];
+    const settingsYears    = (state.settings && state.settings.years)    || [];
+
+    const branchesFromStudents = Array.from(new Set(state.students.map((s) => s.branch).filter(Boolean))).sort();
+    const yearsFromStudents    = Array.from(new Set(state.students.map((s) => s.year).filter(Boolean))).sort();
+
+    const branches = settingsBranches.length > 0 ? settingsBranches : branchesFromStudents;
+    const years    = settingsYears.length    > 0 ? settingsYears    : yearsFromStudents;
+
+    populateSelect(els.studentsFilterBranch, branches, '— كل السنتر —');
+    populateSelect(els.studentsFilterYear,   years,    '— كل المراحل —');
+
+    els.studentsFilterBranch.value = state.studentsFilterBranch;
+    els.studentsFilterYear.value   = state.studentsFilterYear;
+  }
+
   function getTodayActiveRecordForStudent(studentId) {
     const today = todayKey();
     const candidates = state.records.filter(
-      (r) => r.studentId === studentId && r.dateKey === today
+      (r) => String(r.studentId) === String(studentId) && r.dateKey === today
     );
     if (candidates.length === 0) return null;
     candidates.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
@@ -1034,6 +1374,20 @@
       showToast(`${student.name} تم إرساله للاعتماد مسبقًا`, 'info');
       return;
     }
+    // *** BUGFIX (السبب الجذري للمشكلة): زرار "حاضر" كان بيسمح بإعادة
+    // كتابة سجل معتمد بالفعل (approved/synced) بحالة 'draft' على نفس
+    // الـ recordId — وده كان بيمسح اعتماد الأدمن ويرجّع السجل pending
+    // تاني بعد المزامنة، حتى لو الداتا بيز كانت متأكدة إنه approved.
+    // الحماية القديمة كانت بس تعطيل الزرار في الواجهة (UI)، لكن شاشة
+    // الطلاب مش بتتحدث تلقائيًا لما سجل يتغير من جهاز/تاب تاني، فالزرار
+    // كان بيفضل شغال بالغلط. الحماية هنا في منطق الحفظ نفسه تمنع المشكلة
+    // حتى لو الواجهة متأخرة في التحديث. ***
+    if (existing && (existing.status === 'approved' || existing.status === 'synced')) {
+      showToast(`${student.name} تم اعتماد حضوره بالفعل — لا يمكن التعديل`, 'info');
+      // نعيد رسم الكارت فورًا عشان الواجهة تتزامن مع الحالة الحقيقية
+      renderStudentsList();
+      return;
+    }
 
     const now = Date.now();
 
@@ -1149,7 +1503,7 @@
     const branches = (state.settings && state.settings.branches) ? state.settings.branches : FALLBACK_SETTINGS.branches;
     const years    = (state.settings && state.settings.years)    ? state.settings.years    : FALLBACK_SETTINGS.years;
 
-    const RANGE_SIZE_PER_BRANCH = 200;
+    const RANGE_SIZE_PER_BRANCH = 300;
     const BASE_START_ID = 200;
 
     if (!branches || !years || years.length === 0) return ranges;
@@ -1314,15 +1668,13 @@
   }
 
   /* ===================================================================
-     CHANGE #4 (UPDATED) — DRILL-DOWN APPROVALS VIEW
-     Now: Branch → Year → Day → Time
-     Plus: search bar within the rendered cards
+     SESSION CARDS ARCHITECTURE — replaces per-record approval cards
      =================================================================== */
 
   function renderApprovalsView() {
     const totalStudents = state.students.length;
     const activeGroups  = new Set(state.students.map((s) => s.group)).size;
-    const pendingAll    = state.records.filter((r) => r.status === 'pending' || r.status === 'failed');
+    const pendingAll    = state.records.filter((r) => r.status === 'draft' || r.status === 'pending' || r.status === 'failed');
     const today         = todayKey();
     const approvedToday = state.records.filter(
       (r) => (r.status === 'approved' || r.status === 'synced') && r.dateKey === today
@@ -1333,342 +1685,406 @@
     els.statPendingApprovals.textContent = pendingAll.length;
     els.statApprovedToday.textContent    = approvedToday.length;
 
-    populateApprovalFilters();
-    renderApprovalsList();
+    renderSessionCards();
   }
 
   /**
-   * Populates Branch first, then cascades down.
+   * Groups draft/pending/failed records by Branch|Year|Day|Time and
+   * renders one session card per group.
    */
-  function populateApprovalFilters() {
-    const pending = state.records.filter((r) => r.status === 'pending' || r.status === 'failed');
+  function getSessionGroups() {
+    const relevant = state.records.filter(
+      (r) => r.status === 'draft' || r.status === 'pending' || r.status === 'failed'
+    );
 
-    // Branch filter
-    const branches    = Array.from(new Set(pending.map((r) => r.branch).filter(Boolean))).sort();
-    const savedBranch = state.approvalFilterBranch;
-    els.filterBranch.innerHTML = '<option value="">— كل السنتر —</option>' +
-      branches.map((b) => `<option value="${escapeHtml(b)}" ${b === savedBranch ? 'selected' : ''}>${escapeHtml(b)}</option>`).join('');
-    state.approvalFilterBranch = els.filterBranch.value;
+    const groups = {};
+    relevant.forEach((r) => {
+      const key = `${r.branch || ''}|${r.year || ''}|${r.day || ''}|${r.time || ''}`;
+      if (!groups[key]) {
+        groups[key] = {
+          key,
+          branch:  r.branch  || '',
+          year:    r.year    || '',
+          day:     r.day     || '',
+          time:    r.time    || '',
+          dateKey: r.dateKey || todayKey(),
+          records: [],
+          hasFailed: false,
+        };
+      }
+      groups[key].records.push(r);
+      if (r.status === 'failed') groups[key].hasFailed = true;
+    });
 
-    populateYearFilter();
-    populateDayFilter();
-    populateTimeFilter();
+    return groups;
   }
 
-  function populateYearFilter() {
-    const pending   = getBranchFilteredPending();
-    const years     = Array.from(new Set(pending.map((r) => r.year).filter(Boolean))).sort();
-    const savedYear = state.approvalFilterYear;
-    els.filterYear.innerHTML = '<option value="">— كل الصفوف —</option>' +
-      years.map((y) => `<option value="${escapeHtml(y)}" ${y === savedYear ? 'selected' : ''}>${escapeHtml(y)}</option>`).join('');
-    state.approvalFilterYear = els.filterYear.value;
-  }
+  function renderSessionCards() {
+    const groups = getSessionGroups();
+    state.sessionGroups = groups;
 
-  function populateDayFilter() {
-    const pending  = getYearFilteredPending();
-    const days     = Array.from(new Set(pending.map((r) => r.day).filter(Boolean))).sort();
-    const savedDay = state.approvalFilterDay;
-    els.filterDay.innerHTML = '<option value="">— كل الأيام —</option>' +
-      days.map((d) => `<option value="${escapeHtml(d)}" ${d === savedDay ? 'selected' : ''}>${escapeHtml(d)}</option>`).join('');
-    state.approvalFilterDay = els.filterDay.value;
-  }
+    let list = Object.values(groups);
 
-  function populateTimeFilter() {
-    const pending   = getDayFilteredPending();
-    const times     = Array.from(new Set(pending.map((r) => r.time).filter(Boolean))).sort();
-    const savedTime = state.approvalFilterTime;
-    els.filterTime.innerHTML = '<option value="">— كل المواعيد —</option>' +
-      times.map((t) => `<option value="${escapeHtml(t)}" ${t === savedTime ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('');
-    state.approvalFilterTime = els.filterTime.value;
-  }
-
-  function getBranchFilteredPending() {
-    const all = state.records.filter((r) => r.status === 'pending' || r.status === 'failed');
-    if (!state.approvalFilterBranch) return all;
-    return all.filter((r) => r.branch === state.approvalFilterBranch);
-  }
-
-  function getYearFilteredPending() {
-    const branchFiltered = getBranchFilteredPending();
-    if (!state.approvalFilterYear) return branchFiltered;
-    return branchFiltered.filter((r) => r.year === state.approvalFilterYear);
-  }
-
-  function getDayFilteredPending() {
-    const yearFiltered = getYearFilteredPending();
-    if (!state.approvalFilterDay) return yearFiltered;
-    return yearFiltered.filter((r) => r.day === state.approvalFilterDay);
-  }
-
-  /**
-   * Returns the final filtered set respecting all four cascading filters.
-   */
-  function getFullyFilteredPending() {
-    let list = state.records.filter((r) => r.status === 'pending' || r.status === 'failed');
-    if (state.approvalFilterBranch) list = list.filter((r) => r.branch === state.approvalFilterBranch);
-    if (state.approvalFilterYear)   list = list.filter((r) => r.year   === state.approvalFilterYear);
-    if (state.approvalFilterDay)    list = list.filter((r) => r.day    === state.approvalFilterDay);
-    if (state.approvalFilterTime)   list = list.filter((r) => r.time   === state.approvalFilterTime);
-    return list;
-  }
-
-  /**
-   * Renders the filtered pending records, further narrowed by the search box.
-   */
-  function renderApprovalsList() {
-    let filtered = getFullyFilteredPending();
-
-    // ── Task 2 — apply in-view search ──
     const q = state.approvalsSearchQuery;
     if (q) {
-      filtered = filtered.filter((r) =>
-        (r.studentName || '').toLowerCase().includes(q) ||
-        String(r.studentId || '').toLowerCase().includes(q)
+      list = list.filter((g) =>
+        g.records.some((r) =>
+          (r.studentName || '').toLowerCase().includes(q) ||
+          String(r.studentId || '').toLowerCase().includes(q)
+        )
       );
     }
 
     els.approvalsList.innerHTML = '';
 
-    if (filtered.length === 0) {
+    if (list.length === 0) {
       els.noApprovals.classList.remove('hidden');
       els.approveAllBtn.classList.add('hidden');
       return;
     }
 
     els.noApprovals.classList.add('hidden');
-    els.approveAllBtn.classList.remove('hidden');
+    els.approveAllBtn.classList.add('hidden'); // بطل مربوط بسجل مفرد؛ الاعتماد بقى على مستوى الجلسة
 
-    const sorted = [...filtered].sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
-    const frag   = document.createDocumentFragment();
-    sorted.forEach((record) => frag.appendChild(buildApprovalCard(record)));
+    const frag = document.createDocumentFragment();
+    list.forEach((group) => frag.appendChild(buildSessionCard(group)));
     els.approvalsList.appendChild(frag);
   }
 
-  function buildApprovalCard(record) {
-    const node = els.approvalCardTemplate.content.cloneNode(true);
-    const card = node.querySelector('.approval-card');
-    card.dataset.id = record.recordId;
+  function buildSessionCard(group) {
+    const node = els.sessionCardTemplate.content.cloneNode(true);
+    const card = node.querySelector('.session-card');
+    card.dataset.sessionKey = group.key;
 
-    node.querySelector('.student-avatar').textContent = initials(record.studentName);
-    node.querySelector('.student-name').textContent   = record.studentName;
-    node.querySelector('.student-id').textContent     = record.studentId;
-    node.querySelector('.tag-group').textContent      = record.group || '—';
+    const titleParts = [group.year, group.branch].filter(Boolean);
+    node.querySelector('[data-role="sessionTitle"]').textContent = titleParts.join(' — ') || '—';
 
-    const timeEl = node.querySelector('[data-role="time"]');
-    if (record.status === 'failed') {
-      timeEl.textContent = '⚠️ فشلت المزامنة سابقًا';
+    const subParts = [group.day, group.time].filter(Boolean);
+    node.querySelector('[data-role="sessionSub"]').textContent = subParts.join(' — ') || '';
+
+    const totalStudents = state.students.filter((s) =>
+      (s.branch || '') === group.branch &&
+      (s.year   || '') === group.year   &&
+      (s.day    || '') === group.day    &&
+      (s.time   || '') === group.time
+    ).length;
+    const attended = group.records.length;
+    const absent   = Math.max(0, totalStudents - attended);
+
+    node.querySelector('[data-role="metricTotal"]').textContent    = totalStudents;
+    node.querySelector('[data-role="metricAttended"]').textContent = attended;
+    node.querySelector('[data-role="metricAbsent"]').textContent   = absent;
+
+    const statusPill = node.querySelector('[data-role="sessionStatusPill"]');
+    if (group.hasFailed) {
+      statusPill.textContent = '⚠️ فشلت المزامنة';
+      statusPill.classList.add('status-failed');
     } else {
-      timeEl.textContent = formatRelativeTime(record.updatedAt || record.createdAt);
+      statusPill.textContent = `⏳ ${group.records.length} بانتظار الاعتماد`;
     }
-
-    const attendancePill = node.querySelector('[data-role="attendancePill"]');
-    attendancePill.textContent = '✅ حاضر';
-    attendancePill.classList.add('present-pill');
-    if (record.checkinAt) {
-      const checkinLabel = new Date(record.checkinAt).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
-      attendancePill.textContent = `✅ حاضر — ${checkinLabel}`;
-    }
-
-    const hwMax   = record.homeworkMax != null ? record.homeworkMax : CONFIG.DEFAULT_HOMEWORK_MAX;
-    const examMax = record.examMax     != null ? record.examMax     : CONFIG.DEFAULT_EXAM_MAX;
-
-    node.querySelector('[data-role="homeworkPill"]').textContent =
-      record.homeworkGrade != null ? `واجب: ${record.homeworkGrade} / ${hwMax}` : 'واجب: —';
-    node.querySelector('[data-role="examPill"]').textContent =
-      record.examGrade != null ? `امتحان: ${record.examGrade} / ${examMax}` : 'امتحان: —';
-
-    node.querySelector('[data-role="notesText"]').textContent = record.notes || '';
-
-    // ── Task 2: include branch in meta line ──
-    const metaParts = [record.branch, record.year, record.day, record.time].filter(Boolean);
-    node.querySelector('[data-role="metaText"]').textContent = metaParts.join(' — ') || '—';
 
     return node;
   }
 
-  function formatRelativeTime(timestamp) {
-    if (!timestamp) return '';
-    const diffMs  = Date.now() - timestamp;
-    const diffMin = Math.floor(diffMs / 60000);
-    if (diffMin < 1)  return 'الآن';
-    if (diffMin < 60) return `منذ ${diffMin} دقيقة`;
-    const diffHr = Math.floor(diffMin / 60);
-    if (diffHr < 24)  return `منذ ${diffHr} ساعة`;
-    return new Date(timestamp).toLocaleDateString('ar-EG');
-  }
-
   function handleApprovalsListClick(e) {
-    const card = e.target.closest('.approval-card');
+    const card = e.target.closest('.session-card');
     if (!card) return;
-    const recordId = card.dataset.id;
+    const sessionKey = card.dataset.sessionKey;
 
-    if (e.target.closest('[data-action="approve"]')) {
-      approveRecord(recordId);
-    } else if (e.target.closest('[data-action="edit"]')) {
-      openEditModal(recordId);
+    if (e.target.closest('[data-action="approveSession"]')) {
+      approveSession(sessionKey);
+    } else if (e.target.closest('[data-action="editSession"]')) {
+      openEditSessionModal(sessionKey);
     }
   }
 
-  async function approveRecord(recordId) {
-    const record = await db.getRecord(recordId);
-    if (!record) return;
+  /* ===================================================================
+     EDIT SESSION MODAL
+     =================================================================== */
 
-    await db.updateRecordStatus(recordId, 'approved', {
-      approvedAt: Date.now(),
+  function openEditSessionModal(sessionKey) {
+    const group = (state.sessionGroups || getSessionGroups())[sessionKey];
+    if (!group) return;
+
+    state.editingSessionKey = sessionKey;
+
+    const titleParts = [group.year, group.branch].filter(Boolean);
+    els.editSessionTitle.textContent = titleParts.join(' — ') || 'تعديل الجلسة';
+    const subParts = [group.day, group.time].filter(Boolean);
+    els.editSessionSub.textContent = subParts.join(' — ') || '';
+
+    // كل طلاب هذه الجلسة بالظبط، مش بس الحاضرين
+    const sessionStudents = state.students.filter((s) =>
+      (s.branch || '') === group.branch &&
+      (s.year   || '') === group.year   &&
+      (s.day    || '') === group.day    &&
+      (s.time   || '') === group.time
+    );
+
+    const recordByStudentId = {};
+    group.records.forEach((r) => { recordByStudentId[String(r.studentId)] = r; });
+
+    // Draft edit state: studentId -> { present, homeworkGrade, homeworkMax, examGrade, examMax, notes, recordId }
+    const editState = {};
+    sessionStudents.forEach((s) => {
+      const rec = recordByStudentId[String(s.id)];
+      editState[String(s.id)] = {
+        student:       s,
+        present:       !!rec,
+        recordId:      rec ? rec.recordId : null,
+        homeworkGrade: rec && rec.homeworkGrade != null ? rec.homeworkGrade : '',
+        homeworkMax:   rec && rec.homeworkMax   != null ? rec.homeworkMax   : CONFIG.DEFAULT_HOMEWORK_MAX,
+        examGrade:     rec && rec.examGrade     != null ? rec.examGrade     : '',
+        examMax:       rec && rec.examMax       != null ? rec.examMax       : CONFIG.DEFAULT_EXAM_MAX,
+        notes:         rec ? (rec.notes || '') : '',
+      };
     });
 
-    state.records = await db.getAllRecords();
-    renderApprovalsView();
-    updatePendingBadge();
-    showToast(`تم اعتماد سجل ${record.studentName} وسيتم إرساله تلقائيًا`, 'success');
-    vibrate([15, 20, 15]);
-    triggerSync();
+    state.editSessionState = editState;
+    state.editSessionGroup = group;
+
+    els.editSessionSearch.value = '';
+    renderEditSessionStudentList('');
+
+    els.editSessionModal.classList.remove('hidden');
+    els.editSessionModal.setAttribute('aria-hidden', 'false');
+  }
+
+  function renderEditSessionStudentList(query) {
+    const editState = state.editSessionState || {};
+    els.editSessionStudentList.innerHTML = '';
+
+    let ids = Object.keys(editState);
+    if (query) {
+      ids = ids.filter((id) => {
+        const s = editState[id].student;
+        return (s.name || '').toLowerCase().includes(query) || String(s.id || '').toLowerCase().includes(query);
+      });
+    }
+
+    if (ids.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'report-attendee-empty';
+      empty.textContent = 'لا توجد نتائج مطابقة';
+      els.editSessionStudentList.appendChild(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    ids.forEach((studentId) => frag.appendChild(buildEditSessionRow(studentId, editState[studentId])));
+    els.editSessionStudentList.appendChild(frag);
+  }
+
+  function buildEditSessionRow(studentId, entry) {
+    const node = els.editSessionRowTemplate.content.cloneNode(true);
+    const row  = node.querySelector('.edit-session-row');
+    row.dataset.studentId = studentId;
+
+    node.querySelector('[data-role="avatar"]').textContent = initials(entry.student.name);
+    node.querySelector('[data-role="name"]').textContent   = entry.student.name;
+    node.querySelector('[data-role="idTag"]').textContent  = `#${entry.student.id}`;
+
+    const toggleBtn   = node.querySelector('[data-role="presenceToggle"]');
+    const toggleLabel = node.querySelector('[data-role="presenceLabel"]');
+    const gradesBlock = node.querySelector('[data-role="gradesBlock"]');
+
+    function applyPresenceUI(present) {
+      toggleBtn.classList.toggle('is-present', present);
+      toggleLabel.textContent = present ? 'حاضر' : 'غائب';
+      gradesBlock.classList.toggle('hidden', !present);
+    }
+    applyPresenceUI(entry.present);
+
+    toggleBtn.addEventListener('click', () => {
+      entry.present = !entry.present;
+      applyPresenceUI(entry.present);
+    });
+
+    const hwGrade = node.querySelector('[data-field="homeworkGrade"]');
+    const hwMax   = node.querySelector('[data-field="homeworkMax"]');
+    const exGrade = node.querySelector('[data-field="examGrade"]');
+    const exMax   = node.querySelector('[data-field="examMax"]');
+    const notesEl = node.querySelector('[data-field="notes"]');
+
+    hwGrade.value = entry.homeworkGrade;
+    hwMax.value   = entry.homeworkMax;
+    exGrade.value = entry.examGrade;
+    exMax.value   = entry.examMax;
+    notesEl.value = entry.notes;
+
+    hwGrade.addEventListener('input', () => { entry.homeworkGrade = hwGrade.value === '' ? '' : Number(hwGrade.value); });
+    hwMax.addEventListener('input',   () => { entry.homeworkMax   = hwMax.value   === '' ? CONFIG.DEFAULT_HOMEWORK_MAX : Number(hwMax.value); });
+    exGrade.addEventListener('input', () => { entry.examGrade     = exGrade.value === '' ? '' : Number(exGrade.value); });
+    exMax.addEventListener('input',   () => { entry.examMax       = exMax.value   === '' ? CONFIG.DEFAULT_EXAM_MAX : Number(exMax.value); });
+    notesEl.addEventListener('input', () => { entry.notes         = notesEl.value; });
+
+    return node;
+  }
+
+  function closeEditSessionModal() {
+    state.editingSessionKey = null;
+    state.editSessionState  = null;
+    state.editSessionGroup  = null;
+    els.editSessionModal.classList.add('hidden');
+    els.editSessionModal.setAttribute('aria-hidden', 'true');
   }
 
   /**
-   * Task 3 update: "Approve All" now sends branch explicitly in finalize_group payload.
+   * Upserts local records to reflect the edited session state.
+   * Present students → upsert draft/pending record with grades/notes.
+   * Absent students   → delete their local record (so the absences
+   * calculator counts them as not-attended).
    */
-  async function handleApproveAll() {
-    const filtered = getFullyFilteredPending();
-    if (filtered.length === 0) return;
+  async function saveSessionEdit() {
+    const editState = state.editSessionState;
+    const group      = state.editSessionGroup;
+    if (!editState || !group) return;
 
-    const filterDesc = [
-      state.approvalFilterBranch && `السنتر: ${state.approvalFilterBranch}`,
-      state.approvalFilterYear   && `الصف: ${state.approvalFilterYear}`,
-      state.approvalFilterDay    && `اليوم: ${state.approvalFilterDay}`,
-      state.approvalFilterTime   && `الموعد: ${state.approvalFilterTime}`,
-    ].filter(Boolean).join(' / ') || 'جميع الفلاتر';
+    const dateKey = group.dateKey || todayKey();
+
+    for (const studentId in editState) {
+      const entry = editState[studentId];
+
+      if (!entry.present) {
+        if (entry.recordId) {
+          await db.deleteRecord(entry.recordId);
+        }
+        continue;
+      }
+
+      const recordId = entry.recordId || uid('rec');
+      const record = {
+        recordId,
+        studentId:     String(entry.student.id),
+        studentName:   entry.student.name,
+        group:         entry.student.group || '',
+        branch:        group.branch,
+        year:          group.year,
+        day:           group.day,
+        time:          group.time,
+        checkinAt:     Date.now(),
+        homeworkGrade: entry.homeworkGrade === '' ? null : Number(entry.homeworkGrade),
+        homeworkMax:   entry.homeworkMax   === '' ? CONFIG.DEFAULT_HOMEWORK_MAX : Number(entry.homeworkMax),
+        examGrade:     entry.examGrade     === '' ? null : Number(entry.examGrade),
+        examMax:       entry.examMax       === '' ? CONFIG.DEFAULT_EXAM_MAX : Number(entry.examMax),
+        notes:         entry.notes || '',
+        status:        'pending',
+        dateKey,
+        createdAt:     Date.now(),
+        updatedAt:     Date.now(),
+        parentPhone:   entry.student.phone || '',
+      };
+
+      await db.upsertRecord(record);
+    }
+
+    state.records = await db.getAllRecords();
+    closeEditSessionModal();
+    renderApprovalsView();
+    updatePendingBadge();
+    showToast('تم حفظ تعديلات الجلسة', 'success');
+  }
+
+  /**
+   * Approves an entire session: marks all its draft/pending/failed
+   * records as 'approved', logs absences (Enrolled - Attended), pushes
+   * to Supabase, then triggers a full sync.
+   */
+  async function approveSession(sessionKey) {
+    const groups = state.sessionGroups || getSessionGroups();
+    const group  = groups[sessionKey];
+    if (!group) return;
 
     openConfirm(
-      'اعتماد السجلات المرشّحة',
-      `سيتم اعتماد ${filtered.length} سجل (${filterDesc}) وإرسالها دفعة واحدة. هل تريد المتابعة؟`,
+      'اعتماد الجلسة',
+      `سيتم اعتماد ${group.records.length} سجل لهذه الجلسة وإرسالها. هل تريد المتابعة؟`,
       async () => {
-        // 1. Gather exact sessions to finalize (Branch + Year + Group + Day + Time)
-        const sessionsToFinalize = {};
-
-        for (const record of filtered) {
-          if (record.year && record.day && record.time && record.dateKey) {
-            const key = `${record.branch}|${record.year}|${record.group}|${record.day}|${record.time}|${record.dateKey}`;
-            sessionsToFinalize[key] = {
-              branch:  record.branch  || '',
-              year:    record.year,
-              group:   record.group,
-              day:     record.day,
-              time:    record.time,
-              dateKey: record.dateKey,
-            };
-          }
+        for (const record of group.records) {
           await db.updateRecordStatus(record.recordId, 'approved', { approvedAt: Date.now() });
         }
 
         state.records = await db.getAllRecords();
         renderApprovalsView();
         updatePendingBadge();
-        showToast(`تم اعتماد ${filtered.length} سجل بنجاح، جاري الرفع...`, 'success');
+        showToast(`تم اعتماد جلسة (${group.records.length} سجل)، جاري الرفع...`, 'success');
 
-        // 2. Push approved records to API
         await triggerSync();
 
-        // 3. Send exact session details to backend (includes branch) for absentee calc
-        if (isApiConfigured()) {
-          for (const key in sessionsToFinalize) {
-            const session = sessionsToFinalize[key];
-            try {
-              await fetch(CONFIG.API_ENDPOINT, {
-                method: 'POST',
-                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                body: JSON.stringify({
-                  type:    'finalize_group',
-                  branch:  session.branch,
-                  year:    session.year,
-                  group:   session.group,
-                  day:     session.day,
-                  time:    session.time,
-                  dateKey: session.dateKey,
-                }),
-              });
-            } catch (err) {
-              console.warn('[Sync] Failed to trigger finalize_group for:', session, err);
-            }
-          }
-        }
+        const sessionsToFinalize = {
+          [sessionKey]: {
+            branch:  group.branch,
+            year:    group.year,
+            group:   group.records[0] ? group.records[0].group : '',
+            day:     group.day,
+            time:    group.time,
+            dateKey: group.dateKey,
+          },
+        };
+        await finalizeSessionsAndLogAbsences(sessionsToFinalize);
       }
     );
   }
 
-  /* ===================================================================
-     EDIT MODAL (from approvals queue)
-     =================================================================== */
+  /**
+   * منطق finalize_group: لكل جلسة (سنتر/صف/يوم/موعد/تاريخ) اتقفلت بالاعتماد،
+   * بنحسب مين من طلاب المجموعة دي "مش حاضر" (يعني مفيش له سجل حضور معتمد
+   * النهاردة)، وندرجهم في جدول absences مباشرة على Supabase.
+   *
+   * الغياب = (كل طلاب نفس الفرع+الصف+اليوم+الموعد) − (الطلاب اللي جالهم سجل
+   * حضور اليوم بأي حالة نشطة: draft/pending/approved/synced) — عشان منسجّلش
+   * غياب لطالب لسه بيسجل حضوره فعليًا في جهاز تاني في نفس اللحظة.
+   */
+  async function finalizeSessionsAndLogAbsences(sessionsToFinalize) {
+    const sb = initSupabaseClient();
+    if (!sb) return; // أوفلاين أو مش متهيّأ — هيتحسب تاني وقت أقرب مزامنة ناجحة
 
-  async function openEditModal(recordId) {
-    const record = await db.getRecord(recordId);
-    if (!record) return;
+    for (const key in sessionsToFinalize) {
+      const session = sessionsToFinalize[key];
+      try {
+        // كل طلاب هذه الجلسة بالظبط
+        const groupStudents = state.students.filter((s) =>
+          (s.branch || '') === session.branch &&
+          (s.year   || '') === session.year   &&
+          (s.day    || '') === session.day    &&
+          (s.time   || '') === session.time
+        );
+        if (groupStudents.length === 0) continue;
 
-    state.editingRecordId = recordId;
-    els.editStudentName.textContent = `${record.studentName} — #${record.studentId} — ${record.group || ''}`;
+        // الطلاب اللي عندهم سجل حضور (بأي حالة نشطة) اليوم لنفس الجلسة
+        const presentIds = new Set(
+          state.records
+            .filter((r) =>
+              r.dateKey === session.dateKey &&
+              (r.branch || '') === session.branch &&
+              (r.year   || '') === session.year   &&
+              (r.day    || '') === session.day    &&
+              (r.time   || '') === session.time   &&
+              (r.status === 'draft' || r.status === 'pending' ||
+               r.status === 'approved' || r.status === 'synced' || r.status === 'failed')
+            )
+            .map((r) => String(r.studentId))
+        );
 
-    els.editHomeworkGrade.value = record.homeworkGrade != null ? record.homeworkGrade : '';
-    els.editHomeworkMax.value   = record.homeworkMax   != null ? record.homeworkMax   : CONFIG.DEFAULT_HOMEWORK_MAX;
-    els.editExamGrade.value     = record.examGrade     != null ? record.examGrade     : '';
-    els.editExamMax.value       = record.examMax       != null ? record.examMax       : CONFIG.DEFAULT_EXAM_MAX;
-    els.editNotes.value         = record.notes || '';
+        const absentStudents = groupStudents.filter((s) => !presentIds.has(String(s.id)));
+        if (absentStudents.length === 0) continue;
 
-    els.editModal.classList.remove('hidden');
-    els.editModal.setAttribute('aria-hidden', 'false');
-  }
+        const absenceRows = absentStudents.map((s) => ({
+          student_id:    Number(s.id),
+          student_name:  s.name,
+          parent_phone:  s.phone || null,
+          student_group: s.group || session.group || null,
+          absence_date:  session.dateKey,
+        }));
 
-  function closeEditModal() {
-    state.editingRecordId = null;
-    els.editModal.classList.add('hidden');
-    els.editModal.setAttribute('aria-hidden', 'true');
-  }
-
-  async function saveEditModal() {
-    if (!state.editingRecordId) return;
-    const record = await db.getRecord(state.editingRecordId);
-    if (!record) return;
-
-    const homeworkGrade = els.editHomeworkGrade.value;
-    const homeworkMax   = els.editHomeworkMax.value;
-    const examGrade     = els.editExamGrade.value;
-    const examMax       = els.editExamMax.value;
-    const notes         = els.editNotes.value.trim();
-
-    const updated = {
-      ...record,
-      homeworkGrade: homeworkGrade === '' ? null : Number(homeworkGrade),
-      homeworkMax:   homeworkMax   === '' ? CONFIG.DEFAULT_HOMEWORK_MAX : Number(homeworkMax),
-      examGrade:     examGrade     === '' ? null : Number(examGrade),
-      examMax:       examMax       === '' ? CONFIG.DEFAULT_EXAM_MAX : Number(examMax),
-      notes,
-      status:    'pending',
-      updatedAt: Date.now(),
-    };
-
-    await db.upsertRecord(updated);
-    state.records = await db.getAllRecords();
-    closeEditModal();
-    renderApprovalsView();
-    updatePendingBadge();
-    showToast('تم حفظ التعديلات، السجل بانتظار الاعتماد مجددًا', 'success');
-  }
-
-  function confirmDeleteFromEdit() {
-    if (!state.editingRecordId) return;
-    const recordId = state.editingRecordId;
-    openConfirm(
-      'حذف السجل',
-      'سيتم حذف هذا السجل نهائيًا من قائمة الاعتماد. هل أنت متأكد؟',
-      async () => {
-        await db.deleteRecord(recordId);
-        state.records = await db.getAllRecords();
-        closeEditModal();
-        renderApprovalsView();
-        updatePendingBadge();
-        showToast('تم حذف السجل بنجاح', 'success');
+        const { error } = await sb.from('absences').insert(absenceRows);
+        if (error) throw error;
+      } catch (err) {
+        // فشل صامت — منمنعش الاعتماد المحلي من الاكتمال بسبب فشل تسجيل الغياب
+        console.warn('[Sync] تعذّر تسجيل الغياب للجلسة:', session, err);
       }
-    );
+    }
   }
+
 
   /* ===================================================================
      TASK 3 — REPORTS ENGINE (Daily Auto-Reset)

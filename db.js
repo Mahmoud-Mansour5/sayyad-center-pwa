@@ -294,6 +294,94 @@ class SayyadDB {
     });
   }
 
+  /**
+   * ترتيب مراحل السجل من الأقل اكتمالًا للأكثر — بيُستخدم في الدمج عشان
+   * نقرر مين "أوفق" من التاني، بدل ما نفترض إن أي سجل سيرفر بمفتاح مختلف
+   * لازم ياخد الأولوية.
+   *   draft (0) < pending/failed (1) < approved (2) < synced (3)
+   * failed معاملة زي pending لأنها برضه "لسه محتاجة اعتماد/رفع"، مش
+   * تراجع عن أي تقدّم سابق.
+   */
+  _recordRank(status) {
+    switch (status) {
+      case 'draft':    return 0;
+      case 'pending':  return 1;
+      case 'failed':   return 1;
+      case 'approved': return 2;
+      case 'synced':   return 3;
+      default:         return -1;
+    }
+  }
+
+  /**
+   * يرجّع أي سجل محلي (أيًا كانت حالته) لنفس الطالب في نفس اليوم.
+   * ده المفتاح المنطقي للـ dedup: student_id + date_key وليس recordId،
+   * لأن نفس الطالب ممكن يتسجّله جهازين مختلفين بـ recordId مختلف محليًا
+   * قبل المزامنة.
+   */
+  async getRecordByStudentAndDate(studentId, dateKey) {
+    const all = await this.getAllRecords();
+    return all.find(
+      (r) => String(r.studentId) === String(studentId) && r.dateKey === dateKey
+    ) || null;
+  }
+
+  /**
+   * دمج سجل قادم من Supabase (سيرفر) مع السجل المحلي لنفس الطالب/اليوم،
+   * مع منع التكرار (نفس الطالب ميتعرضش مرتين في نفس اليوم) — من غير ما
+   * نضيع تقدّم محلي أعلى مرحلة من اللي جاي من السيرفر.
+   *
+   * *** BUGFIX (مراجعة عميقة) ***
+   * النسخة القديمة كانت بتمسح أي سجل محلي draft/pending/failed فورًا بمجرد
+   * ما تلاقي سجل سيرفر مختلف الـ recordId لنفس الطالب/اليوم — حتى لو سجل
+   * السيرفر ده كان لسه "pending" برضه (يعني نفس الشخص رفعه هو نفسه من
+   * الجهاز ده أو من سباق بين جهازين). النتيجة: سجل "pending" المستخدم
+   * اللي لسه بيستنى اعتماد الأدمن كان ممكن يتمسح فجأة في نص العملية.
+   *
+   * القاعدة الجديدة: السيرفر مايستبدلش المحلي إلا لو كان أوفق فعلًا
+   * (rank أعلى). لو نفس المرحلة أو أقل، المحلي بيفضل زي ما هو (وبنسيب
+   * upsert بمفتاح recordId العادي يتكفّل بأي تحديث تفصيلي لاحقًا لو
+   * الـ recordId اتفق).
+   *
+   * قواعد الدمج:
+   *  - مفيش سجل محلي أصلاً → أضف سجل السيرفر كما هو.
+   *  - نفس recordId بالظبط → تحديث عادي (السيرفر أحدث نسخة لنفس السجل).
+   *  - recordId مختلف، ورتبة سجل السيرفر أعلى من رتبة المحلي (مثلاً
+   *    محلي draft/pending وسيرفر approved/synced لأن جهاز تاني خلّص
+   *    الاعتماد) → امسح المحلي القديم وثبّت سجل السيرفر (منع تكرار).
+   *  - recordId مختلف، ورتبة سجل السيرفر ≤ رتبة المحلي (مثلاً المحلي
+   *    pending والسيرفر كمان pending/draft) → سيب المحلي زي ما هو؛
+   *    منمسحش سجل لسه بيستنى اعتماد الأدمن.
+   */
+  async mergeServerRecord(serverRecord) {
+    await this.init();
+    const localMatch = await this.getRecordByStudentAndDate(serverRecord.studentId, serverRecord.dateKey);
+
+    if (!localMatch) {
+      return this.upsertRecord(serverRecord);
+    }
+
+    // نفس الـ recordId بالظبط → تحديث عادي (مفيش خطر تكرار أو فقدان تقدّم).
+    if (localMatch.recordId === serverRecord.recordId) {
+      return this.upsertRecord({ ...localMatch, ...serverRecord });
+    }
+
+    // recordId مختلف لنفس الطالب/اليوم — قارن الرتبة قبل أي حذف.
+    const localRank  = this._recordRank(localMatch.status);
+    const serverRank = this._recordRank(serverRecord.status);
+
+    if (serverRank > localRank) {
+      // سجل السيرفر أوفق فعلًا (مثلاً جهاز تاني اعتمد/زامن السجل ده) —
+      // آمن نستبدل المحلي الأقل تقدّمًا بيه.
+      await this.deleteRecord(localMatch.recordId);
+      return this.upsertRecord(serverRecord);
+    }
+
+    // سجل السيرفر بنفس رتبة المحلي أو أقل — ما نلمسش المحلي، عشان منمسحش
+    // سجل "pending" (أو draft) المستخدم لسه شغال عليه/مستني اعتماده.
+    return localMatch;
+  }
+
   async deleteRecord(recordId) {
     await this.init();
     if (this._useFallback) {

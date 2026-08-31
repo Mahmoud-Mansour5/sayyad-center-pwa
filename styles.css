@@ -627,6 +627,14 @@ input, textarea, select { border: none; outline: none; }
   font-size: 12.5px;
 }
 
+/* فلتر صفحة الطلاب: عمودين بس (السنتر / المرحلة)، ومسافة أقل تحته
+   لأنه متبوع بشرائح الفلتر السريع (filter-chips) */
+.students-filters {
+  grid-template-columns: 1fr 1fr;
+  margin-top: 12px;
+  margin-bottom: 0;
+}
+
 .approvals-list { display: flex; flex-direction: column; gap: 14px; }
 
 .approval-card {
@@ -1127,3 +1135,61 @@ body:not(.light-theme) .report-attendee-item { border-bottom-color: rgba(255,255
 .student-schedule-item:empty {
   display: none;
 }
+/* ══════════════════════════════════════════════════
+   SESSION CARDS ARCHITECTURE — Approvals view refactor
+   ══════════════════════════════════════════════════ */
+
+.session-cards-list { display: flex; flex-direction: column; gap: 14px; }
+
+.session-card {
+  background: var(--bg-card); border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg); padding: 16px; box-shadow: var(--shadow-sm);
+}
+
+.session-card-header {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  margin-bottom: 10px;
+}
+
+.session-card-title { font-size: 15px; font-weight: 800; margin: 0 0 2px; }
+.session-card-sub   { font-size: 12px; color: var(--text-muted); font-weight: 600; }
+
+.session-status-pill {
+  font-size: 10.5px; font-weight: 800; padding: 5px 10px;
+  border-radius: var(--radius-round); white-space: nowrap; flex-shrink: 0;
+  background: var(--accent-orange); color: #fff;
+}
+.session-status-pill.status-failed { background: var(--danger); }
+
+.session-metrics { margin-bottom: 14px; }
+
+.session-card-actions { display: flex; gap: 10px; }
+.session-card-actions .btn { flex: 1; }
+
+/* Edit Session Modal */
+.edit-session-box { max-width: 520px; width: 100%; }
+
+.edit-session-student-list {
+  display: flex; flex-direction: column; gap: 10px;
+  max-height: 55vh; overflow-y: auto;
+}
+
+.edit-session-row {
+  border: 1px solid var(--border-color); border-radius: var(--radius-md);
+  padding: 12px; background: var(--bg-card-alt);
+}
+
+.edit-session-row-head { display: flex; align-items: center; gap: 10px; }
+.edit-session-row-head .student-meta { flex: 1; min-width: 0; }
+
+.presence-toggle {
+  flex-shrink: 0; font-size: 12px; font-weight: 800; padding: 8px 14px;
+  border-radius: var(--radius-round); border: 1.5px solid var(--border-color);
+  background: var(--danger-light); color: var(--danger); cursor: pointer;
+}
+.presence-toggle.is-present {
+  background: var(--success-light); color: #0a7a55; border-color: var(--accent-green);
+}
+
+.edit-session-row-grades { margin-top: 10px; }
+.edit-session-row-grades.hidden { display: none; }
