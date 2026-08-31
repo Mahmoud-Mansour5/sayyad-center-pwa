@@ -580,9 +580,11 @@
   </div>
 </div>
 
-<!-- Supabase JS SDK — لازم يتحمّل قبل db.js و app.js عشان يبقى متاح كـ window.supabase -->
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
-<script src="db.js"></script>
-<script src="app.js"></script>
+<!-- Supabase JS SDK — لازم يتحمّل قبل db.js و app.js عشان يبقى متاح كـ window.supabase.
+     defer بيضمن إن ده بيحصل بالترتيب الصح (السكريبتات المؤجلة بتتنفذ
+     بنفس ترتيبها في الـ DOM) من غير ما تبلوك رندر الـ splash screen. -->
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js" defer></script>
+<script src="db.js" defer></script>
+<script src="app.js" defer></script>
 </body>
 </html>

@@ -861,6 +861,14 @@
     const sb = initSupabaseClient();
     if (!sb) return; // Supabase مش متهيّأ — نفضل نشتغل أوفلاين بهدوء
 
+    // *** BUGFIX (Sync Overwrite): PULL الأول قبل أي PUSH — عشان لو جهاز
+    // تاني (Device A) اعتمد سجل على السيرفر، الجهاز ده يحدّث نسخته المحلية
+    // لأعلى حالة (approved) الأول، قبل ما يحاول يبعت نسخته القديمة (pending)
+    // ويكتب فوق حالة السيرفر غلط. ***
+    await pullTodayRecordsAndMerge(sb);
+    state.students = await db.getAllStudents();
+    state.records  = await db.getAllRecords();
+
     const pendingStudents = await db.getStudentsPendingCreation();
     // *** BUGFIX: لازم نضيف 'pending' هنا — دي السجلات اللي المستخدم
     // لسه دلوقتي ضغط "إرسال للاعتماد" عليها. من غيرها الأدمن مش هيشوف
@@ -888,8 +896,7 @@
     );
 
     if (pendingStudents.length === 0 && toSyncRecords.length === 0) {
-      // مفيش حاجة نبعتها، بس ممكن لسه نحتاج نسحب تحديثات من أجهزة تانية
-      await pullTodayRecordsAndMerge(sb);
+      // مفيش حاجة نبعتها، وأصلًا سحبنا فوق — مفيش داعي لأي حاجة تانية
       return;
     }
 

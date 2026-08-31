@@ -110,7 +110,27 @@ class SayyadDB {
 
       request.onsuccess = (event) => {
         this._db = event.target.result;
+
+        // *** FIX (App Freeze on Upgrade): لو تاب/نسخة تانية من التطبيق
+        // (أو الـ service worker) عندها اتصال قديم مفتوح، وحصل bump في
+        // DB_VERSION، الاتصال الحالي ده هيستقبل 'versionchange' — نقفله
+        // ونعمل reload صامت عشان الاتصال الجديد يقدر يفتح من غير ما
+        // يستني (يبلوك) على الاتصال القديم.
+        this._db.onversionchange = () => {
+          this._db.close();
+          window.location.reload();
+        };
+
         resolve();
+      };
+
+      // *** FIX (App Freeze on Upgrade): لو فيه اتصال قديم متعلق (blocked)
+      // ومنع الـ upgrade من الاستمرار، الـ request مش هيوصل لا لـ onsuccess
+      // ولا onerror — هيفضل عالق. الحل: نعمل reload يقفل التاب الحالي
+      // ويفتح اتصال جديد بعد ما القديم يتقفل من مكان تاني.
+      request.onblocked = () => {
+        console.warn('[SayyadDB] IndexedDB upgrade blocked — إعادة تحميل الصفحة.');
+        window.location.reload();
       };
 
       request.onerror = (event) => {
@@ -361,9 +381,30 @@ class SayyadDB {
       return this.upsertRecord(serverRecord);
     }
 
-    // نفس الـ recordId بالظبط → تحديث عادي (مفيش خطر تكرار أو فقدان تقدّم).
+    // نفس الـ recordId بالظبط.
+    // *** BUGFIX (PULL قديم بيكتب فوق تقدّم محلي على نفس الـ recordId) ***
+    // لو الـ sync بيعمل PULL قبل PUSH، ممكن السيرفر يرجّع نسخة "قديمة"
+    // لنفس الـ recordId (مثلاً لسه pending) في حين إن المستخدم عمل
+    // Approve محليًا فعلًا (status بقى approved) قبل ما الـ sync يشتغل.
+    // الـ spread القديم { ...localMatch, ...serverRecord } كان بياخد
+    // status دايمًا من serverRecord، فكان بيرجّع السجل المحلي المعتمد
+    // لـ "pending" تاني غلط — لحظة ما الـ PULL يجيب النسخة القديمة قبل
+    // ما الـ PUSH يوصل يحدّث السيرفر. الحل: نفس منطق الرتبة اللي بنستخدمه
+    // في حالة الـ recordId المختلف.
     if (localMatch.recordId === serverRecord.recordId) {
-      return this.upsertRecord({ ...localMatch, ...serverRecord });
+      const localRank  = this._recordRank(localMatch.status);
+      const serverRank = this._recordRank(serverRecord.status);
+
+      if (serverRank >= localRank) {
+        // السيرفر بنفس رتبة المحلي أو أوفق (أو حالة مش معروفة) — آمن
+        // نحدّث بكل بيانات السيرفر عادي.
+        return this.upsertRecord({ ...localMatch, ...serverRecord });
+      }
+
+      // السيرفر أقل رتبة (نسخة قديمة رجعت بسبب الـ PULL قبل الـ PUSH) —
+      // سيب status وتقدّم المحلي زي ما هو، ودمج باقي الحقول (لو فيه
+      // تحديثات وصفية مفيدة من السيرفر) من غير ما نلمس status.
+      return this.upsertRecord({ ...localMatch, ...serverRecord, status: localMatch.status });
     }
 
     // recordId مختلف لنفس الطالب/اليوم — قارن الرتبة قبل أي حذف.
