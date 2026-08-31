@@ -321,6 +321,15 @@ class SayyadDB {
    *   draft (0) < pending/failed (1) < approved (2) < synced (3)
    * failed معاملة زي pending لأنها برضه "لسه محتاجة اعتماد/رفع"، مش
    * تراجع عن أي تقدّم سابق.
+   *
+   * *** إضافة (Tombstone) *** 'removed' (طالب اتعلّم "غائب" صراحةً أثناء
+   * تعديل الجلسة) معاملة بنفس رتبة 'approved' (2) — مش أعلى رتبة ثابتة.
+   * السبب: "غائب" مش دايمًا لازم تكسب أي حضور تاني بشكل تلقائي — ممكن
+   * حد يرجّع الطالب "حاضر" بعد كده عن قصد (سجل pending جديد)، ولازم
+   * القرار الأحدث زمنيًا هو اللي يكسب، مش رتبة ثابتة. عشان كده التعارض
+   * بين removed وأي حالة تانية بنفس الرتبة أو رتبة قريبة بيتحل بمقارنة
+   * الوقت (updatedAt) في mergeServerRecord عن طريق _isNewerRecord، مش
+   * بالاعتماد على هذه الدالة وحدها.
    */
   _recordRank(status) {
     switch (status) {
@@ -328,9 +337,45 @@ class SayyadDB {
       case 'pending':  return 1;
       case 'failed':   return 1;
       case 'approved': return 2;
+      case 'removed':  return 2;
       case 'synced':   return 3;
       default:         return -1;
     }
+  }
+
+  /**
+   * *** إضافة (Time-based tie-break) ***
+   * بيقارن بين سجلين لهما نفس الرتبة (_recordRank) تقريبًا، عشان نحدد
+   * مين "أحدث" فعليًا بالوقت — مستخدمة تحديدًا لحل تعارض 'removed' ضد
+   * 'pending/approved/draft' بنفس الرتبة أو رتبة متقاربة، واللي مفيهاش
+   * صح مطلق غير "مين اتاخد قراره بعد التاني؟". بترجع true لو candidate
+   * (المرشح الجديد) أحدث فعليًا من current (المحلي/الموجود).
+   * لو مفيش updatedAt واضح على أي الطرفين، نرجع للرتبة العادية كـ fallback.
+   */
+  _isNewerRecord(candidate, current) {
+    const cRank = this._recordRank(candidate.status);
+    const curRank = this._recordRank(current.status);
+
+    // نلجأ لمقارنة الوقت فقط لما يكون فيه تنافس حقيقي بين 'removed'
+    // (قرار غياب صريح) وأي حالة حضور فعلية تانية (draft/pending/approved/
+    // synced) لنفس السجل أو نفس الطالب/اليوم — عشان القرار الأحدث زمنيًا
+    // هو اللي يكسب في هذه الحالة تحديدًا، مش رتبة ثابتة.
+    const isRemovedConflict =
+      (candidate.status === 'removed') !== (current.status === 'removed');
+
+    if (!isRemovedConflict) {
+      return cRank > curRank;
+    }
+
+    const cTime   = candidate.updatedAt || candidate.createdAt || 0;
+    const curTime = current.updatedAt   || current.createdAt   || 0;
+
+    if (cTime === curTime) {
+      // تعادل تام — سيب الرتبة العادية تحسم (removed=2 هتكسب draft/pending
+      // بس تخسر approved/synced لو نفس الوقت بالظبط، حالة نادرة جدًا).
+      return cRank > curRank;
+    }
+    return cTime > curTime;
   }
 
   /**
@@ -392,34 +437,31 @@ class SayyadDB {
     // ما الـ PUSH يوصل يحدّث السيرفر. الحل: نفس منطق الرتبة اللي بنستخدمه
     // في حالة الـ recordId المختلف.
     if (localMatch.recordId === serverRecord.recordId) {
-      const localRank  = this._recordRank(localMatch.status);
-      const serverRank = this._recordRank(serverRecord.status);
-
-      if (serverRank >= localRank) {
-        // السيرفر بنفس رتبة المحلي أو أوفق (أو حالة مش معروفة) — آمن
-        // نحدّث بكل بيانات السيرفر عادي.
+      if (this._isNewerRecord(serverRecord, localMatch)) {
+        // السيرفر أوفق/أحدث فعليًا (أو حالة مش معروفة) — آمن نحدّث بكل
+        // بيانات السيرفر عادي.
         return this.upsertRecord({ ...localMatch, ...serverRecord });
       }
 
-      // السيرفر أقل رتبة (نسخة قديمة رجعت بسبب الـ PULL قبل الـ PUSH) —
-      // سيب status وتقدّم المحلي زي ما هو، ودمج باقي الحقول (لو فيه
-      // تحديثات وصفية مفيدة من السيرفر) من غير ما نلمس status.
-      return this.upsertRecord({ ...localMatch, ...serverRecord, status: localMatch.status });
+      // السيرفر أقدم/أقل تقدّمًا (نسخة قديمة رجعت بسبب الـ PULL قبل الـ
+      // PUSH، أو تعارض removed اتحسم لصالح المحلي) — سيب status وتقدّم
+      // المحلي زي ما هو، ودمج باقي الحقول الوصفية المفيدة من السيرفر.
+      return this.upsertRecord({ ...localMatch, ...serverRecord, status: localMatch.status, updatedAt: localMatch.updatedAt });
     }
 
-    // recordId مختلف لنفس الطالب/اليوم — قارن الرتبة قبل أي حذف.
-    const localRank  = this._recordRank(localMatch.status);
-    const serverRank = this._recordRank(serverRecord.status);
-
-    if (serverRank > localRank) {
-      // سجل السيرفر أوفق فعلًا (مثلاً جهاز تاني اعتمد/زامن السجل ده) —
-      // آمن نستبدل المحلي الأقل تقدّمًا بيه.
+    // recordId مختلف لنفس الطالب/اليوم — قارن الأوفقية (رتبة + وقت) قبل
+    // أي حذف.
+    if (this._isNewerRecord(serverRecord, localMatch)) {
+      // سجل السيرفر أوفق/أحدث فعلًا (مثلاً جهاز تاني اعتمد السجل، أو
+      // قرار "غائب"/"حاضر" أحدث زمنيًا من جهاز تاني) — آمن نستبدل
+      // المحلي الأقل أوفقية بيه.
       await this.deleteRecord(localMatch.recordId);
       return this.upsertRecord(serverRecord);
     }
 
-    // سجل السيرفر بنفس رتبة المحلي أو أقل — ما نلمسش المحلي، عشان منمسحش
-    // سجل "pending" (أو draft) المستخدم لسه شغال عليه/مستني اعتماده.
+    // سجل السيرفر أقدم/أقل أوفقية — ما نلمسش المحلي، عشان منمسحش سجل
+    // "pending" (أو draft، أو حتى "removed" أحدث) المستخدم لسه شغال
+    // عليه أو قرر فيه قرار أحدث.
     return localMatch;
   }
 

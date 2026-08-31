@@ -141,26 +141,50 @@
     };
   }
 
+  /**
+   * *** BUGFIX (Tombstone / Time-based merge) ***
+   * لازم نبعت توقيت التحديث المحلي الحقيقي (updatedAt) مع كل سجل لجدول
+   * records على Supabase، تحت عمود client_updated_at. من غيره، أي سجل
+   * راجع من السيرفر كان بياخد Date.now() (وقت لحظة القراءة، مش وقت
+   * التحديث الفعلي) — وده كان بيخلي أي سجل قادم من السيرفر يبان "الأحدث"
+   * دايمًا بشكل خاطئ، فمنطق مقارنة الوقت في db._isNewerRecord (المستخدم
+   * لحل تعارض removed ضد حضور فعلي) كان هيفشل تمامًا.
+   *
+   * ⚠️ يتطلب عمود جديد على جدول records في Supabase:
+   *     client_updated_at  (نوع: timestamptz أو bigint، Nullable)
+   *   لو العمود مش موجود، الرفع (upsert) هيفشل أو الحقل هيتجاهل حسب
+   *   إعدادات RLS/schema عندك — لازم تضيفه قبل نشر هذا التحديث.
+   */
   function recordToRow(record) {
     return {
-      record_id:         record.recordId,
-      student_id:        Number(record.studentId),
-      student_name:      record.studentName || null,
-      student_group:     record.group || null,
-      attendance_status: 'present',
-      homework_grade:    record.homeworkGrade == null ? null : Number(record.homeworkGrade),
-      homework_max:      record.homeworkMax   == null ? null : Number(record.homeworkMax),
-      exam_grade:        record.examGrade     == null ? null : Number(record.examGrade),
-      exam_max:          record.examMax       == null ? null : Number(record.examMax),
-      notes:             record.notes || null,
-      status:            record.status,
-      date_key:          record.dateKey,
-      parent_phone:      record.parentPhone || null,
-      approved_at:       record.approvedAt ? new Date(record.approvedAt).toISOString() : null,
+      record_id:          record.recordId,
+      student_id:         Number(record.studentId),
+      student_name:       record.studentName || null,
+      student_group:      record.group || null,
+      attendance_status:  'present',
+      homework_grade:     record.homeworkGrade == null ? null : Number(record.homeworkGrade),
+      homework_max:       record.homeworkMax   == null ? null : Number(record.homeworkMax),
+      exam_grade:         record.examGrade     == null ? null : Number(record.examGrade),
+      exam_max:           record.examMax       == null ? null : Number(record.examMax),
+      notes:              record.notes || null,
+      status:             record.status,
+      date_key:           record.dateKey,
+      parent_phone:       record.parentPhone || null,
+      approved_at:        record.approvedAt ? new Date(record.approvedAt).toISOString() : null,
+      client_updated_at:  new Date(record.updatedAt || record.createdAt || Date.now()).toISOString(),
     };
   }
 
   function rowToRecord(row) {
+    // *** BUGFIX: نفضّل client_updated_at (توقيت التعديل الحقيقي المُرسَل
+    // من الجهاز) لو موجود؛ لو العمود مش موجود بعد (قبل ما تضيفه على
+    // Supabase)، نرجع لـ approved_at ثم created_at كـ fallback آمن —
+    // أفضل من Date.now() اللي كان بيكسر مقارنة الوقت تمامًا. ***
+    const fallbackTime = row.approved_at || row.created_at;
+    const resolvedUpdatedAt = row.client_updated_at
+      ? new Date(row.client_updated_at).getTime()
+      : (fallbackTime ? new Date(fallbackTime).getTime() : Date.now());
+
     return {
       recordId:      row.record_id,
       studentId:     String(row.student_id),
@@ -179,7 +203,7 @@
       status:        row.status || 'approved',
       dateKey:       row.date_key,
       createdAt:     row.created_at ? new Date(row.created_at).getTime() : Date.now(),
-      updatedAt:     Date.now(),
+      updatedAt:     resolvedUpdatedAt,
       approvedAt:    row.approved_at ? new Date(row.approved_at).getTime() : null,
       syncedAt:      Date.now(),
     };
@@ -884,7 +908,8 @@
     // sync. الحل: أي سجل كده يتحذف محليًا فورًا قبل أي محاولة رفع.
     const knownStudentIds = new Set(state.students.map((s) => String(s.id)));
     const orphanedRecords = state.records.filter(
-      (r) => (r.status === 'pending' || r.status === 'failed' || r.status === 'draft') &&
+      (r) => (r.status === 'pending' || r.status === 'failed' ||
+              r.status === 'draft'   || r.status === 'removed') &&
              !knownStudentIds.has(String(r.studentId))
     );
     for (const orphan of orphanedRecords) {
@@ -894,8 +919,11 @@
       state.records = await db.getAllRecords();
     }
 
+    // *** BUGFIX (Tombstone): 'removed' لازم يترفع برضه، وإلا هيفضل السجل
+    // القديم (الحضور) هو الظاهر على السيرفر، وأي جهاز يسحبه هيرجّعه محليًا. ***
     const toSyncRecords = state.records.filter(
-      (r) => r.status === 'pending' || r.status === 'approved' || r.status === 'failed'
+      (r) => r.status === 'pending' || r.status === 'approved' ||
+             r.status === 'failed'  || r.status === 'removed'
     );
 
     if (pendingStudents.length === 0 && toSyncRecords.length === 0) {
@@ -933,11 +961,13 @@
       // بعد نجاح الرفع — رفع سجل "pending" لازم يفضل "pending" محليًا
       // (لسه بانتظار اعتماد الأدمن)، مش يتحول لـ "synced" غلط.
       const wasStatus = record.status;
-      const localRank = db._recordRank(wasStatus);
       const rankKey   = `${Number(record.studentId)}|${record.dateKey}`;
       const serverTop = serverRankMap.get(rankKey);
 
-      if (serverTop && serverTop.rank > localRank) {
+      // *** استخدام _isNewerRecord بدل مقارنة رتبة مباشرة — عشان تعارض
+      // removed ضد pending/approved يتحسم بالوقت (updatedAt) لما يكون
+      // فيه تنافس حقيقي، مش برتبة ثابتة قد تكون غلط في اتجاه واحد. ***
+      if (serverTop && db._isNewerRecord(serverTop.row ? enrichRecordFromStudent(rowToRecord(serverTop.row)) : { status: null }, record)) {
         // *** FIX: في جهاز تاني سبقنا فعلاً بنسخة أوفق (مثلاً اعتمد/زامن
         // السجل ده) — منرفعش نسختنا القديمة فوقها (ده اللي كان بيسبب رجوع
         // سجلات معتمدة لـ pending). بدل كده، نلحق بالحالة الصحيحة محليًا
@@ -962,7 +992,11 @@
           //   - pending  (أو failed كان أصله pending)  → يفضل pending
           //     محليًا، لأنه لسه محتاج اعتماد الأدمن؛ الرفع هنا معناه بس
           //     إنه بقى مرئي في طابور الاعتماد المركزي على Supabase.
-          record.status = (wasStatus === 'approved') ? 'synced' : 'pending';
+          //   - removed  (tombstone غياب) → يفضل removed زي ما هو، مش
+          //     تتحول لحالة تانية غلط.
+          if (wasStatus === 'approved') record.status = 'synced';
+          else if (wasStatus === 'removed') record.status = 'removed';
+          else record.status = 'pending';
           record.syncedAt = Date.now();
           await db.upsertRecord(record);
           recSuccess++;
@@ -1416,7 +1450,12 @@
     els.studentsFilterYear.value   = state.studentsFilterYear;
   }
 
-  function getTodayActiveRecordForStudent(studentId) {
+  /**
+   * بترجع آخر سجل لهذا الطالب اليوم (أي حالة، شامل 'removed') — يستخدمها
+   * منطق الحفظ (handlePresentClick) عشان يعرف الـ recordId الصحيح لإعادة
+   * استخدامه بدل ما ينشئ سجل مكرر يتعارض مع الـ tombstone القديم.
+   */
+  function getTodayAnyRecordForStudent(studentId) {
     const today = todayKey();
     const candidates = state.records.filter(
       (r) => String(r.studentId) === String(studentId) && r.dateKey === today
@@ -1424,6 +1463,18 @@
     if (candidates.length === 0) return null;
     candidates.sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt));
     return candidates[0];
+  }
+
+  /**
+   * *** BUGFIX (Tombstone) *** سجل بحالة 'removed' معناه "الطالب اتحدد
+   * غائب صراحةً" — ده مش سجل حضور نشط، فلازم شاشة الطلاب (وشرط تعطيل
+   * الأزرار) تتعامل معاه كأن مفيش سجل نشط خالص (تسمح بالضغط على "حاضر"
+   * من جديد بشكل طبيعي، بدل ما يفضل الكارت واقف على حالة مش متعرّفة).
+   */
+  function getTodayActiveRecordForStudent(studentId) {
+    const record = getTodayAnyRecordForStudent(studentId);
+    if (record && record.status === 'removed') return null;
+    return record;
   }
 
   function renderStudentsList() {
@@ -1619,8 +1670,17 @@
 
     const now = Date.now();
 
+    // *** BUGFIX (Tombstone): لو آخر سجل لهذا الطالب اليوم كان 'removed'
+    // (اتحدد غائب قبل كده)، لازم نعيد استخدام نفس الـ recordId بدل ما
+    // ننشئ سجل جديد منفصل — عشان يفضل سجل واحد بس لكل طالب/يوم (وده
+    // الافتراض اللي مبني عليه db.getRecordByStudentAndDate / mergeServerRecord).
+    // لو أنشأنا recordId جديد، هيبقى عندنا سجلين متعارضين لنفس الطالب/اليوم
+    // (القديم removed + الجديد draft) وهيحصل تضارب دايم بينهم مع كل مزامنة.
+    const anyRecordToday = getTodayAnyRecordForStudent(studentId);
+    const reusableRecord = existing || anyRecordToday; // existing already excludes removed
+
     const record = {
-      recordId:      existing ? existing.recordId : uid('rec'),
+      recordId:      reusableRecord ? reusableRecord.recordId : uid('rec'),
       studentId:     student.id,
       studentName:   student.name,
       group:         student.group  || '',
@@ -2160,8 +2220,22 @@
   /**
    * Upserts local records to reflect the edited session state.
    * Present students → upsert draft/pending record with grades/notes.
-   * Absent students   → delete their local record (so the absences
-   * calculator counts them as not-attended).
+   * Absent students   → *** BUGFIX (Tombstone بدل الحذف الصامت) ***
+   *
+   * قبل كده: تحويل طالب لـ"غائب" كان بيعمل db.deleteRecord() محلي بس،
+   * من غير أي إشارة على Supabase. النتيجة: السجل القديم كان يفضل موجود
+   * على السيرفر بحالته القديمة (pending/approved)، وأي جهاز تاني (أو
+   * حتى نفس الجهاز) بيعمل مزامنة بعد كده كان "يسحبه" تاني من Supabase
+   * ويرجّعه محليًا وكأنه سجل وارد جديد — فالطالب يرجع "حاضر" تلقائيًا
+   * من غير قصد، وده كان بيحصل بالذات لو جهاز تاني بعت له نفس السجل
+   * القديم أثناء نفس دورة المزامنة.
+   *
+   * الحل: مفيش حذف فعلي خالص هنا. الطالب اللي بيتحول لـ"غائب" بياخد
+   * سجله المحلي حالة صريحة 'removed' (tombstone) بدل ما يتمسح، وده
+   * بيترفع على Supabase بنفس الـ record_id (upsert)، فأي جهاز يسحب هذا
+   * السجل بعد كده هيلاقيه 'removed' بوضوح، مش هيتعامل معاه كسجل جديد.
+   * كل أماكن حساب الحضور/الغياب في التطبيق (طابور الاعتماد، التقارير)
+   * بتستثني 'removed' زي ما بتستثني عدم وجود سجل خالص.
    */
   async function saveSessionEdit() {
     const editState = state.editSessionState;
@@ -2175,8 +2249,20 @@
 
       if (!entry.present) {
         if (entry.recordId) {
-          await db.deleteRecord(entry.recordId);
+          // كان له سجل حضور فعلي قبل كده — نحوّله لـ tombstone بدل
+          // الحذف، عشان القرار ده يترفع ويتزامن صح مع باقي الأجهزة.
+          const existingRecord = await db.getRecord(entry.recordId);
+          if (existingRecord) {
+            await db.upsertRecord({
+              ...existingRecord,
+              status:    'removed',
+              updatedAt: Date.now(),
+            });
+          }
         }
+        // لو مكانش له سجل أصلًا (كان غائب فعلًا من البداية) — مفيش داعي
+        // ننشئ tombstone لسجل ماكانش موجود، عشان ما نضخّمش عدد السجلات
+        // بلا داعي.
         continue;
       }
 
@@ -2211,6 +2297,11 @@
     renderApprovalsView();
     updatePendingBadge();
     showToast('تم حفظ تعديلات الجلسة', 'success');
+
+    // *** الرفع فورًا لـ Supabase — لازم السيرفر ياخد الـ tombstone بسرعة
+    // عشان الأجهزة التانية ما تسحبش النسخة القديمة (قبل التعديل) وترجّع
+    // الطالب حاضر بالغلط في الفترة اللي قبل أول مزامنة دورية. ***
+    if (navigator.onLine) triggerSync();
   }
 
   /**
