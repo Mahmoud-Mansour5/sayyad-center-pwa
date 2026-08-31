@@ -88,7 +88,8 @@
      بتكلم Supabase بترجع بهدوء من غير ما تكسر شغل الأوفلاين.
      =================================================================== */
 
-  let supabaseClient = null;
+  let supabaseClient  = null;
+  let realtimeChannel = null; // Supabase Realtime channel — records/students live sync
 
   function initSupabaseClient() {
     if (supabaseClient) return supabaseClient;
@@ -343,6 +344,7 @@
     // Fetch fresh data from server if online.
     if (navigator.onLine) {
       fetchInitialData();
+      setupRealtimeSync();
     }
 
     // Change #1: restore session via a simple flag in localStorage
@@ -817,6 +819,7 @@
       updateSyncBadge();
       showToast('تم استعادة الاتصال بالإنترنت، جاري المزامنة...', 'info');
       triggerSync();
+      setupRealtimeSync(); // لو كانت القناة اتقفلت أثناء الانقطاع، حاول تاني
     });
     window.addEventListener('offline', () => {
       updateSyncBadge();
@@ -914,12 +917,42 @@
     }
 
     // ── 2) PUSH السجلات ──
-    let recSuccess = 0, recFail = 0;
+    //
+    // *** FIX (Race Protection — PUSH) ***
+    // الـ PULL اللي فوق (بداية الدالة) بيتم مرة واحدة قبل الحلقة دي، لكن
+    // بينه وبين لحظة رفع كل سجل بالفعل ممكن يكون فيه ثواني بتعدي (خصوصًا
+    // لو فيه سجلات كتير)، وجهاز تاني ممكن يكون اعتمد/زامن سجل لنفس
+    // الطالب في اليوم في نفس اللحظة دي بالظبط. عشان نقفل الفجوة دي لأقصى
+    // درجة ممكنة، بنعمل فحص "طازة" ومباشر لحالة كل سجل على السيرفر (batched
+    // حسب dateKey) قبل أي رفع فعلي — مش هنعتمد بس على الـ PULL الجماعي اللي فات.
+    const serverRankMap = await fetchServerRecordRanks(sb, toSyncRecords);
+
+    let recSuccess = 0, recFail = 0, recSkipped = 0;
     for (const record of toSyncRecords) {
       // نحتفظ بالحالة الأصلية قبل المحاولة عشان نعرف الحالة "المستهدفة"
       // بعد نجاح الرفع — رفع سجل "pending" لازم يفضل "pending" محليًا
       // (لسه بانتظار اعتماد الأدمن)، مش يتحول لـ "synced" غلط.
       const wasStatus = record.status;
+      const localRank = db._recordRank(wasStatus);
+      const rankKey   = `${Number(record.studentId)}|${record.dateKey}`;
+      const serverTop = serverRankMap.get(rankKey);
+
+      if (serverTop && serverTop.rank > localRank) {
+        // *** FIX: في جهاز تاني سبقنا فعلاً بنسخة أوفق (مثلاً اعتمد/زامن
+        // السجل ده) — منرفعش نسختنا القديمة فوقها (ده اللي كان بيسبب رجوع
+        // سجلات معتمدة لـ pending). بدل كده، نلحق بالحالة الصحيحة محليًا
+        // عن طريق نفس منطق الدمج (rank-aware) ونعتبر الرفع ده "متجاوَز"،
+        // مش فشل حقيقي (فمنعملهوش retry كـ failed).
+        try {
+          const mergedRecord = enrichRecordFromStudent(rowToRecord(serverTop.row));
+          await db.mergeServerRecord(mergedRecord);
+        } catch (err) {
+          console.warn('[Sync] تعذّر دمج نسخة السيرفر الأوفق أثناء تجاوز الرفع', err);
+        }
+        recSkipped++;
+        continue;
+      }
+
       try {
         const ok = await pushRecordToApi(sb, record);
         if (ok) {
@@ -957,7 +990,66 @@
 
     if (recSuccess > 0) showToast(`تمت مزامنة ${recSuccess} سجل بنجاح`, 'success');
     if (recFail    > 0) showToast(`تعذّرت مزامنة ${recFail} سجل، سيُعاد المحاولة تلقائيًا`, 'error');
+    if (recSkipped > 0) showToast(`تم تجاهل رفع ${recSkipped} سجل لأن جهاز آخر اعتمده/زامنه بالفعل`, 'info');
 
+    refreshCurrentTabView();
+  }
+
+  /**
+   * *** FIX (Race Protection — PUSH) ***
+   * فحص "طازة" ومباشر (مش من الـ PULL الجماعي اللي حصل في بداية triggerSync)
+   * لأعلى حالة موجودة فعليًا على السيرفر لكل سجل هنرفعه، مجمّع (batched)
+   * حسب dateKey لتقليل عدد الطلبات. بيرجع Map:
+   *   `${studentId}|${dateKey}` → { rank, row }
+   * لو السيرفر مالوش سجل لنفس الطالب/اليوم أصلاً، مش هيتضاف مفتاح ليه في
+   * الـ Map (يعني آمن نرفع السجل عادي — مفيش حد سبقنا بيه).
+   */
+  async function fetchServerRecordRanks(sb, records) {
+    const map = new Map();
+    if (!Array.isArray(records) || records.length === 0) return map;
+
+    const studentIdsByDateKey = {};
+    records.forEach((r) => {
+      const dk = r.dateKey || todayKey();
+      if (!studentIdsByDateKey[dk]) studentIdsByDateKey[dk] = new Set();
+      studentIdsByDateKey[dk].add(Number(r.studentId));
+    });
+
+    for (const dateKey in studentIdsByDateKey) {
+      const studentIds = Array.from(studentIdsByDateKey[dateKey]);
+      if (studentIds.length === 0) continue;
+      try {
+        const { data, error } = await sb
+          .from('records')
+          .select('*')
+          .eq('date_key', dateKey)
+          .in('student_id', studentIds);
+        if (error) throw error;
+
+        (data || []).forEach((row) => {
+          const key  = `${row.student_id}|${row.date_key}`;
+          const rank = db._recordRank(row.status);
+          const existing = map.get(key);
+          if (!existing || rank > existing.rank) {
+            map.set(key, { rank, row });
+          }
+        });
+      } catch (err) {
+        // فشل صامت — لو الفحص الطازة فشل، بنرجع لسلوك الرفع العادي
+        // (مش هنعتبره حظر)، لأن الـ PULL الجماعي في بداية الدورة أصلاً
+        // بيدي حماية معقولة، والفحص ده تحسين إضافي مش الحماية الوحيدة.
+        console.warn('[Sync] تعذّر التحقق الطازة من حالة السجلات قبل الرفع', err);
+      }
+    }
+
+    return map;
+  }
+
+  /**
+   * تجميعة التحديثات المشتركة بعد أي مصدر بيانات جديد (sync / realtime) —
+   * مستخدمة في أكتر من مكان عشان الواجهة تفضل متطابقة مع الحالة المحلية.
+   */
+  function refreshCurrentTabView() {
     updatePendingBadge();
     if (state.activeTab === 'attendance') renderStudentsList();
     if (state.activeTab === 'approvals')  renderApprovalsView();
@@ -990,9 +1082,7 @@
         // Session Cards / Reports / Attendance auto-refresh, عشان أي جهاز
         // يشوف حالة السجلات الحقيقية فورًا (زرار "حاضر" يتعطل تلقائيًا
         // لو الجلسة اتعمدت من جهاز تاني، بدل ما يفضل شغال بالغلط).
-        if (state.activeTab === 'attendance') renderStudentsList();
-        if (state.activeTab === 'approvals')  renderApprovalsView();
-        if (state.activeTab === 'reports')    renderReportsView();
+        refreshCurrentTabView();
       }
     } catch (err) {
       console.warn('[Sync] تعذّر سحب سجلات اليوم من Supabase.', err);
@@ -1038,20 +1128,131 @@
   }
 
   /**
-   * *** UPDATE FIX (مُعدَّل بعد ملاحظتك) ***
-   * الهدف الأساسي لسه قائم: أي رفع كود جديد لازم يوصل للأجهزة تلقائيًا
-   * من غير ما حد يغيّر رقم CACHE_VERSION يدويًا.
+   * *** FIX (Realtime — بدل الاعتماد على الـ 30 ثانية بس) ***
+   * بدل ما كل جهاز يستنى لحد 30 ثانية (أو دورة الـ polling الجاية) عشان
+   * يعرف إن سجل اتعمد/اتغيّر/اتمسح على السيرفر، بنعمل اشتراك Realtime في
+   * جدولي records وstudents. أي INSERT/UPDATE/DELETE بيوصل فورًا (خلال
+   * أجزاء من الثانية) لكل الأجهزة المتصلة، وبيتدمج بنفس منطق الرتبة
+   * (mergeServerRecord) اللي بيحمي من التراجع.
    *
-   * لكن *بدون* أي reload تلقائي مفروض على المستخدم. اللي بيحصل دلوقتي:
-   *   1. أي service worker جديد بيتكتشف → نستنى يخلص "installed" وبعدين
-   *      نبعتله SKIP_WAITING عشان يتفعّل في الخلفية (يبقى هو المتحكم في
-   *      طلبات الشبكة الجديدة)، من غير أي تأثير على الصفحة المفتوحة حاليًا.
-   *   2. نفحص كل ساعة (وكل ما التاب يرجع visible) هل فيه نسخة أحدث على
-   *      السيرفر، بدل ما نستنى فحص المتصفح التلقائي البطيء.
-   *   3. أول ما نسخة جديدة تخلص تفعيل، بنوري توست بسيط وبس — مفيش
-   *      reload، مفيش أي قطع لشغل السكرتيرة. لو عايزة تاخد آخر نسخة،
-   *      تضغط على التوست هي بنفسها وقتها المناسب (أو حتى تتجاهله
-   *      والتحديث هيتطبّق تلقائي أول ما تقفل وتفتح التاب تاني بشكل طبيعي).
+   * *** ملحوظة تشغيلية مهمة (لازم تتعمل مرة واحدة من لوحة Supabase) ***
+   * الاشتراك ده معتمد على إن جدولي "records" و"students" مفعّل عليهم
+   * Realtime replication من Database → Replication في لوحة تحكم Supabase
+   * (توگل بسيط لكل جدول). من غير الخطوة دي، الاشتراك هيفضل "مفتوح" بس
+   * مش هيستقبل أي حدث، والتطبيق هيرجع تلقائيًا يعتمد على الـ polling كل
+   * 30 ثانية كـ fallback (مفيش أي كسر لو الخطوة دي متعملتش).
+   *
+   * الاشتراك مش شرط للتشغيل الصحيح — هو تحسين للسرعة/الدقة فقط. لو فشل
+   * لأي سبب (شبكة، إعدادات)، كل الحماية التانية (rank/merge/الفحص الطازة
+   * قبل الرفع) شغالة برضه بشكل مستقل.
+   */
+  function setupRealtimeSync() {
+    if (realtimeChannel) return; // مسجّل بالفعل
+    const sb = initSupabaseClient();
+    if (!sb || typeof sb.channel !== 'function') return;
+
+    try {
+      realtimeChannel = sb
+        .channel('sayyad-live-sync')
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'records' },
+          handleRealtimeRecordChange
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'students' },
+          handleRealtimeStudentChange
+        )
+        .subscribe((status) => {
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            // فشل صامت — نفضل نعتمد على الـ polling العادي كـ fallback،
+            // ونسمح بمحاولة إعادة الاشتراك في المرة الجاية اللي setupRealtimeSync
+            // بتتنادى فيها (مثلاً عند استعادة الاتصال).
+            console.warn('[Realtime] القناة اتقفلت/فشلت (' + status + ') — الاعتماد على المزامنة الدورية.');
+            if (realtimeChannel) {
+              try { sb.removeChannel(realtimeChannel); } catch (_) { /* noop */ }
+            }
+            realtimeChannel = null;
+          }
+        });
+    } catch (err) {
+      console.warn('[Realtime] تعذّر إنشاء قناة التحديث الفوري — الاعتماد على المزامنة الدورية.', err);
+      realtimeChannel = null;
+    }
+  }
+
+  /**
+   * INSERT/UPDATE: سجل جديد أو حالته اتغيّرت (مثلاً جهاز تاني اعتمد سجل) —
+   * بيتدمج فورًا بنفس منطق الرتبة، فمينفعش يرجّع سجل معتمد لحالة أقل.
+   * DELETE: سجل اتمسح مباشرة من الداتابيز (يدويًا من لوحة Supabase مثلاً) —
+   * بيتمسح محليًا فورًا بدل ما الجهاز يحاول "يرفعه تاني" في دورة الـ sync
+   * الجاية على أساس إنه لسه pending عنده.
+   */
+  async function handleRealtimeRecordChange(payload) {
+    try {
+      if (payload.eventType === 'DELETE') {
+        const oldRow = payload.old || {};
+        if (oldRow.record_id) {
+          await db.deleteRecord(oldRow.record_id);
+          state.records = await db.getAllRecords();
+          refreshCurrentTabView();
+        }
+        return;
+      }
+
+      const row = payload.new;
+      if (!row) return;
+      const record = enrichRecordFromStudent(rowToRecord(row));
+      await db.mergeServerRecord(record);
+      state.records = await db.getAllRecords();
+      refreshCurrentTabView();
+    } catch (err) {
+      console.warn('[Realtime] فشل معالجة تحديث سجل فوري', err);
+    }
+  }
+
+  /**
+   * طالب جديد اتضاف من جهاز تاني، أو بياناته اتعدّلت — بيتحدّث محليًا فورًا
+   * عشان القوائم/الفلاتر/حساب الغياب يفضلوا متطابقين بين كل الأجهزة.
+   * DELETE نادرة (مفيش زرار حذف طالب في الواجهة حاليًا) — بنعيد جلب كل
+   * البيانات من السيرفر كحل بسيط وآمن بدل منطق دمج جزئي.
+   */
+  async function handleRealtimeStudentChange(payload) {
+    try {
+      if (payload.eventType === 'DELETE') {
+        if (navigator.onLine) fetchInitialData();
+        return;
+      }
+
+      const row = payload.new;
+      if (!row) return;
+      await db.upsertStudent(rowToStudent(row));
+      state.students = await db.getAllStudents();
+      refreshCurrentTabView();
+    } catch (err) {
+      console.warn('[Realtime] فشل معالجة تحديث طالب فوري', err);
+    }
+  }
+
+  /**
+   * *** UPDATE FIX (تحديث إجباري ذكي — مُعدَّل بعد المراجعة) ***
+   * التوست الاختياري القديم شِيل. السبب: التطبيق ده حساس جدًا لفروق
+   * النسخة بين الأجهزة، لأن منطق المزامنة نفسه (rank/merge/push) لازم
+   * يشتغل بنفس الكود بالظبط على كل جهاز، وإلا رجعنا لنفس مشكلة
+   * "شغال في جهاز ومش شغال في التاني". فـ"توست ممكن يتجاهله حد لساعات"
+   * مش حل كافي لتطبيق حضور/درجات.
+   *
+   * السلوك الجديد:
+   *   1. أي service worker جديد بيتكتشف → يتفعّل في الخلفية فورًا
+   *      (SKIP_WAITING) زي الأول، من غير ما يأثر على الصفحة المفتوحة.
+   *   2. فحص دوري لوجود نسخة أحدث: كل ساعة + كل ما التاب يظهر (visible)
+   *      + فورًا عند استعادة الاتصال بالنت (online) — عشان أسرع اكتشاف.
+   *   3. أول ما النسخة الجديدة تبقى هي المتحكمة (controllerchange)،
+   *      بنعمل reload تلقائي **إجباري**، مش اختياري. عشان منقطعش عمل
+   *      السكرتيرة في نص كتابة درجة أو تعديل جلسة، بنستنى لحد ما مفيش
+   *      مودال شغال فعليًا (بحد أقصى بسيط للانتظار)، مع توست بسيط
+   *      يوضّح إن التحديث هيحصل تلقائيًا.
    */
   function registerServiceWorker() {
     if (!('serviceWorker' in navigator)) return;
@@ -1069,7 +1270,7 @@
           if (!nw) return;
           nw.addEventListener('statechange', () => {
             if (nw.state === 'installed' && navigator.serviceWorker.controller) {
-              // نسخة جديدة خلصت التنزيل — فعّلها في الخلفية (بدون reload).
+              // نسخة جديدة خلصت التنزيل — فعّلها في الخلفية (بدون reload لسه).
               nw.postMessage('SKIP_WAITING');
             } else if (nw.state === 'activated') {
               console.info('[SW] Cache updated.');
@@ -1086,17 +1287,19 @@
           if (document.visibilityState === 'visible') reg.update().catch(() => {});
         });
 
+        // *** إضافة: افحص فورًا كمان عند استعادة الاتصال بالنت، عشان
+        // النسخة الجديدة توصل بأسرع ما يمكن بدل ما تستنى الفحص الساعي. ***
+        window.addEventListener('online', () => reg.update().catch(() => {}));
+
       }).catch((err) => console.warn('[SW] Registration failed', err));
 
-      // النسخة الجديدة بقت شغالة (controllerchange) — من غير أي reload
-      // إجباري. بس نوري توست يسيب القرار للمستخدم يضغط عليه لو حابب
-      // يحدّث الصفحة دلوقتي؛ غير كده، هيتطبّق تلقائي أول ما هو يقفل
-      // ويفتح التاب بنفسه في وقت طبيعي.
-      let notifiedUpdate = false;
+      // النسخة الجديدة بقت شغالة فعليًا (controllerchange) → reload
+      // إجباري ذكي، مش توست اختياري.
+      let reloading = false;
       navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (notifiedUpdate) return;
-        notifiedUpdate = true;
-        showUpdateAvailableToast();
+        if (reloading) return;
+        reloading = true;
+        forceUpdateReload();
       });
 
       navigator.serviceWorker.ready.then((reg) => {
@@ -1110,29 +1313,47 @@
   }
 
   /**
-   * توست بسيط بيقول "فيه نسخة جديدة" ومعاه زرار "تحديث الآن" اختياري.
-   * لو المستخدم مضغطش، التوست بيختفي لوحده والتحديث هيتطبّق طبيعي في
-   * المرة الجاية اللي يفتح فيها التطبيق من جديد — مفيش أي إجبار.
+   * بيرجع true لو فيه مودال فيه "شغل حي" للمستخدم (إدخال بيانات لسه ما
+   * اتحفظتش) لازم نستنى يقفل قبل ما نعمل reload إجباري بسببه.
+   * reportExpandModal اتعمد استبعاده عمدًا لأنه عرض فقط (مفيش إدخال بيانات).
    */
-  function showUpdateAvailableToast() {
-    const toast = document.createElement('div');
-    toast.className = 'toast toast-info';
-    toast.innerHTML = `
-      <span>🔄</span>
-      <span>فيه تحديث جديد للتطبيق</span>
-      <button type="button" data-role="updateNowBtn" style="margin-inline-start:8px;text-decoration:underline;background:none;border:none;color:inherit;cursor:pointer;">تحديث الآن</button>
-    `;
-    els.toastContainer.appendChild(toast);
+  function isBlockingModalOpen() {
+    return [els.editSessionModal, els.addStudentModal, els.confirmModal]
+      .filter(Boolean)
+      .some((modal) => !modal.classList.contains('hidden'));
+  }
 
-    toast.querySelector('[data-role="updateNowBtn"]').addEventListener('click', () => {
-      window.location.reload();
-    });
+  /**
+   * *** UPDATE FIX — Reload إجباري ذكي ***
+   * بيوري توست بسيط يوضّح إن التحديث هيحصل تلقائيًا (مفيش زرار "لاحقًا")،
+   * وبعدين بيعمل window.location.reload() فورًا — إلا لو فيه مودال شغال
+   * فعليًا (زي تعديل جلسة أو إضافة طالب)، وقتها بيستنى لحد ما يتقفل،
+   * بحد أقصى MAX_WAIT_MS عشان مانستناش للأبد لو المستخدم ناسي مودال فاتح.
+   */
+  function forceUpdateReload() {
+    const MAX_WAIT_MS       = 30000; // أقصى انتظار قبل ما نجبر الـ reload برضه
+    const CHECK_INTERVAL_MS = 1000;
+    const startedAt         = Date.now();
 
-    // اختفاء تلقائي بعد فترة أطول من التوست العادي (مش استعجال على قرار المستخدم)
-    setTimeout(() => {
-      toast.classList.add('toast-out');
-      setTimeout(() => toast.remove(), 250);
-    }, 12000);
+    if (els.toastContainer) {
+      const toast = document.createElement('div');
+      toast.className = 'toast toast-info';
+      toast.innerHTML = `<span>🔄</span><span>تم رفع نسخة جديدة من التطبيق — جاري التحديث تلقائيًا...</span>`;
+      els.toastContainer.appendChild(toast);
+    }
+
+    const tryReload = () => {
+      const blocked  = isBlockingModalOpen();
+      const timedOut = (Date.now() - startedAt) >= MAX_WAIT_MS;
+      if (!blocked || timedOut) {
+        window.location.reload();
+        return;
+      }
+      setTimeout(tryReload, CHECK_INTERVAL_MS);
+    };
+
+    // إمهال بسيط عشان التوست يبان قبل الـ reload المباشر لو مفيش عمل شغال.
+    setTimeout(tryReload, 600);
   }
 
   /* ===================================================================
