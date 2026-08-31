@@ -1729,17 +1729,15 @@
     }
 
     const homeworkGrade = card.querySelector('[data-field="homeworkGrade"]').value;
-    const homeworkMax   = card.querySelector('[data-field="homeworkMax"]').value;
     const examGrade     = card.querySelector('[data-field="examGrade"]').value;
-    const examMax       = card.querySelector('[data-field="examMax"]').value;
     const notes         = card.querySelector('[data-field="notes"]').value.trim();
 
     const updated = {
       ...existing,
       homeworkGrade: homeworkGrade === '' ? null : Number(homeworkGrade),
-      homeworkMax:   homeworkMax   === '' ? CONFIG.DEFAULT_HOMEWORK_MAX : Number(homeworkMax),
+      homeworkMax:   CONFIG.DEFAULT_HOMEWORK_MAX,
       examGrade:     examGrade     === '' ? null : Number(examGrade),
-      examMax:       examMax       === '' ? CONFIG.DEFAULT_EXAM_MAX : Number(examMax),
+      examMax:       CONFIG.DEFAULT_EXAM_MAX,
       notes,
       status:    'pending',
       updatedAt: Date.now(),
@@ -2189,21 +2187,18 @@
     });
 
     const hwGrade = node.querySelector('[data-field="homeworkGrade"]');
-    const hwMax   = node.querySelector('[data-field="homeworkMax"]');
     const exGrade = node.querySelector('[data-field="examGrade"]');
-    const exMax   = node.querySelector('[data-field="examMax"]');
     const notesEl = node.querySelector('[data-field="notes"]');
 
     hwGrade.value = entry.homeworkGrade;
-    hwMax.value   = entry.homeworkMax;
     exGrade.value = entry.examGrade;
-    exMax.value   = entry.examMax;
     notesEl.value = entry.notes;
 
+    entry.homeworkMax = CONFIG.DEFAULT_HOMEWORK_MAX;
+    entry.examMax      = CONFIG.DEFAULT_EXAM_MAX;
+
     hwGrade.addEventListener('input', () => { entry.homeworkGrade = hwGrade.value === '' ? '' : Number(hwGrade.value); });
-    hwMax.addEventListener('input',   () => { entry.homeworkMax   = hwMax.value   === '' ? CONFIG.DEFAULT_HOMEWORK_MAX : Number(hwMax.value); });
     exGrade.addEventListener('input', () => { entry.examGrade     = exGrade.value === '' ? '' : Number(exGrade.value); });
-    exMax.addEventListener('input',   () => { entry.examMax       = exMax.value   === '' ? CONFIG.DEFAULT_EXAM_MAX : Number(exMax.value); });
     notesEl.addEventListener('input', () => { entry.notes         = notesEl.value; });
 
     return node;
@@ -2278,9 +2273,9 @@
         time:          group.time,
         checkinAt:     Date.now(),
         homeworkGrade: entry.homeworkGrade === '' ? null : Number(entry.homeworkGrade),
-        homeworkMax:   entry.homeworkMax   === '' ? CONFIG.DEFAULT_HOMEWORK_MAX : Number(entry.homeworkMax),
+        homeworkMax:   CONFIG.DEFAULT_HOMEWORK_MAX,
         examGrade:     entry.examGrade     === '' ? null : Number(entry.examGrade),
-        examMax:       entry.examMax       === '' ? CONFIG.DEFAULT_EXAM_MAX : Number(entry.examMax),
+        examMax:       CONFIG.DEFAULT_EXAM_MAX,
         notes:         entry.notes || '',
         status:        'pending',
         dateKey,
