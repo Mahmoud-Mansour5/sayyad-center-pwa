@@ -35,7 +35,7 @@
  * -------------------------------------------------------------
  */
 
-const CACHE_VERSION = 'v1.2.9';
+const CACHE_VERSION = 'v1.3.1';
 const STATIC_CACHE = `sayyad-static-${CACHE_VERSION}`;
 const RUNTIME_CACHE = `sayyad-runtime-${CACHE_VERSION}`;
 
@@ -101,7 +101,7 @@ self.addEventListener('fetch', (event) => {
 
   // Only handle GET requests; let POST (e.g. API sync calls) pass through
   // untouched so they hit the network directly and fail/succeed naturally.
-  if (request.method !== 'GET') return;
+  if (request.method !== 'GET' || request.url.includes('supabase.co')) return;
 
   const url = new URL(request.url);
 
